@@ -6,7 +6,7 @@ use crate::{
     lobby::ROOM_PROTOCOL,
     network::{GuestEndpoint, Ticket},
     preferences::Profile,
-    voice::{join_microphone, ScenarioPlayback},
+    voice::{join_microphone, remote_pcm_stream, ScenarioPlayback},
 };
 use futures_util::{
     future::{join_all, try_join_all},
@@ -16,7 +16,6 @@ use livekit::{
     prelude::{RemoteAudioTrack, RemoteTrack, Room, RoomEvent},
     webrtc::{
         audio_source::native::NativeAudioSource,
-        audio_stream::native::NativeAudioStream,
         prelude::AudioFrame,
         stats::{InboundRtpStats, RtcStats},
     },
@@ -254,13 +253,13 @@ const MARKER_COUNT: usize = 10;
 const MARKER_SLOT_MS: u64 = 160;
 const MARKER_LENGTH_MS: u64 = 80;
 const PLAYERS: usize = 4;
-const MARKER_WINDOW_MS: u64 = MARKER_SLOT_MS * (PLAYERS * MARKER_COUNT) as u64;
-const OBSERVATION_MS: u64 = MARKER_WINDOW_MS + 400;
+const TIMELINE_INTERVAL: Duration = Duration::from_millis(500);
 type MarkerTimes = [OnceLock<Instant>; MARKER_COUNT];
 
 #[derive(Default)]
 struct AudioProbe {
     start: OnceLock<Instant>,
+    long_run: bool,
     sent: [MarkerTimes; PLAYERS],
     stop: AtomicBool,
     input_frames: [AtomicU64; PLAYERS],
@@ -269,6 +268,18 @@ struct AudioProbe {
 }
 
 impl AudioProbe {
+    fn marker_slot_ms(&self) -> u64 {
+        MARKER_SLOT_MS * if self.long_run { 4 } else { 1 }
+    }
+
+    fn marker_window_ms(&self) -> u64 {
+        self.marker_slot_ms() * (PLAYERS * MARKER_COUNT) as u64
+    }
+
+    fn observation_ms(&self) -> u64 {
+        self.marker_window_ms() + 400
+    }
+
     fn schedule(&self) -> Instant {
         *self
             .start
@@ -276,7 +287,7 @@ impl AudioProbe {
     }
 
     fn deadline(&self) -> Instant {
-        self.schedule() + Duration::from_millis(OBSERVATION_MS)
+        self.schedule() + Duration::from_millis(self.observation_ms())
     }
 }
 
@@ -339,8 +350,11 @@ async fn feed_probe(
     let markers: [_; MARKER_COUNT] =
         std::array::from_fn(|number| tone_block(marker_frequency(sender, number)));
     let period = Duration::from_millis(10);
+    let marker_slot_ms = probe.marker_slot_ms();
+    let observation = Duration::from_millis(probe.observation_ms());
     let mut next = Instant::now();
     let mut previous_frame = next;
+    rtp_trace::phase("pcm-feeding", sender);
     loop {
         thread::sleep(next.saturating_duration_since(Instant::now()));
         if probe.stop.load(Ordering::Relaxed) {
@@ -350,9 +364,10 @@ async fn feed_probe(
         let tick = next;
         let missed = (now.saturating_duration_since(tick).as_millis() / 10) as u32;
         next += period * (1 + missed);
-        let measuring = probe.start.get().is_some_and(|&start| {
-            now >= start && now < start + Duration::from_millis(OBSERVATION_MS)
-        });
+        let measuring = probe
+            .start
+            .get()
+            .is_some_and(|&start| now >= start && now < start + observation);
         if measuring {
             probe.input_frames[sender].fetch_add(1, Ordering::Relaxed);
             let gap_us = now.duration_since(previous_frame).as_micros() as u64;
@@ -365,11 +380,11 @@ async fn feed_probe(
             .and_then(|start| tick.checked_duration_since(*start))
         {
             let elapsed_ms = elapsed.as_millis() as u64;
-            let slot = (elapsed_ms / MARKER_SLOT_MS) as usize;
+            let slot = (elapsed_ms / marker_slot_ms) as usize;
             let number = slot / PLAYERS;
             if number < markers.len()
                 && slot % PLAYERS == sender
-                && elapsed_ms % MARKER_SLOT_MS < MARKER_LENGTH_MS
+                && elapsed_ms % marker_slot_ms < MARKER_LENGTH_MS
             {
                 probe.sent[sender][number].get_or_init(|| {
                     rtp_trace::marker("input", sender, None, number, now.into_std());
@@ -488,7 +503,7 @@ async fn measure_track(
     receiver: usize,
     probe: &AudioProbe,
 ) -> Result<MeasuredPath> {
-    let mut stream = NativeAudioStream::new(track.rtc_track(), 48_000, 1);
+    let mut stream = remote_pcm_stream(track);
     let mut path = MeasuredPath {
         sender,
         receiver,
@@ -531,6 +546,10 @@ async fn measure_playout(
         // warm-up. Waiting for the measurement window would create a PCM backlog.
         let mut next = Instant::now();
         let mut output = [0; 480];
+        let timeline = rtp_trace::timeline_requested();
+        let mut sample_at = next + TIMELINE_INTERVAL;
+        let mut missed_periods = 0;
+        let mut max_lateness_us = 0;
         while next < deadline {
             thread::sleep(next.saturating_duration_since(Instant::now()));
             let callback = Instant::now();
@@ -542,8 +561,34 @@ async fn measure_playout(
             for (path, base) in &mut paths {
                 path.observe(&output, *base, at, &probe, 0.16);
             }
-            let intervals = (callback.saturating_duration_since(next).as_millis() / 10) as u32;
+            let late = callback.saturating_duration_since(next);
+            let intervals = (late.as_millis() / period.as_millis()) as u32;
             next += period * (intervals + 1);
+            if timeline {
+                missed_periods += u64::from(intervals);
+                max_lateness_us = max_lateness_us.max(late.as_micros() as u64);
+                if at >= sample_at {
+                    rtp_trace::playout(
+                        receiver,
+                        at.into_std(),
+                        missed_periods,
+                        max_lateness_us,
+                        playback.sample(),
+                    );
+                    sample_at = at + TIMELINE_INTERVAL;
+                    missed_periods = 0;
+                    max_lateness_us = 0;
+                }
+            }
+        }
+        if timeline {
+            rtp_trace::playout(
+                receiver,
+                Instant::now().into_std(),
+                missed_periods,
+                max_lateness_us,
+                playback.sample(),
+            );
         }
         paths.into_iter().map(|(path, _)| path).collect()
     })
@@ -558,8 +603,9 @@ fn latency_ms(sorted: &[Duration], percentile: usize) -> f64 {
         .map_or(f64::NAN, |value| value.as_secs_f64() * 1000.)
 }
 
-fn report_probe(endpoint: &str, paths: &[MeasuredPath], minimum_delivered: usize) -> Result<()> {
-    let expected = OBSERVATION_MS as usize * 48;
+fn report_probe(endpoint: &str, paths: &[MeasuredPath], observation_ms: u64) -> Result<()> {
+    let expected = observation_ms as usize * 48;
+    let minimum_delivered = expected * 95 / 100;
     let mut all = Vec::new();
     for path in paths {
         let mut marks: Vec<_> = path.marks.iter().copied().flatten().collect();
@@ -582,12 +628,13 @@ fn report_probe(endpoint: &str, paths: &[MeasuredPath], minimum_delivered: usize
     }
     all.sort_unstable();
     println!(
-        "{endpoint} total: {}/{} marks across {} paths, p50={:.1} ms p95={:.1} ms max={:.1} ms",
+        "{endpoint} total: {}/{} marks across {} paths, p50={:.1} ms p95={:.1} ms p99={:.1} ms max={:.1} ms",
         all.len(),
         paths.len() * MARKER_COUNT,
         paths.len(),
         latency_ms(&all, 50),
         latency_ms(&all, 95),
+        latency_ms(&all, 99),
         latency_ms(&all, 100),
     );
     if paths.len() != PLAYERS * (PLAYERS - 1)
@@ -626,7 +673,7 @@ async fn hear_tone(
 }
 
 async fn verify_tone(track: &RemoteAudioTrack, hz: f64) -> Result<()> {
-    let mut stream = NativeAudioStream::new(track.rtc_track(), 48_000, 1);
+    let mut stream = remote_pcm_stream(track);
     let mut verified_samples = 0;
     while verified_samples < 4800 {
         let frame = stream.next().await.ok_or("decoded stream ended early")?;
@@ -811,6 +858,7 @@ async fn exercise_four_players(
     storage: &Path,
 ) -> Result<()> {
     let (host_ws, snapshot) = login(host.gateway, key, &host.credential, None).await?;
+    rtp_trace::phase("room-admitted", 0);
     let room_id = snapshot["roomId"].as_str().ok_or("no room id")?;
     let host_id = snapshot["selfId"].as_str().ok_or("no host id")?;
     let mut lobbies = vec![(host_ws, host.gateway)];
@@ -819,6 +867,7 @@ async fn exercise_four_players(
         let profile = Profile::load(storage.join(format!("guest-{index}")))?;
         let credential = profile.player_credential(&host.overlay.id());
         let (ws, snapshot) = login(guest.gateway, key, &credential, Some(guest.media)).await?;
+        rtp_trace::phase("room-admitted", index + 1);
         let guest_id = snapshot["selfId"].as_str().ok_or("no guest id")?;
         if snapshot["roomId"] != room_id
             || snapshot["members"].as_array().map(Vec::len) != Some(index + 2)
@@ -828,14 +877,23 @@ async fn exercise_four_players(
         lobbies.push((ws, guest.gateway));
         tones.push((guest_id.to_string(), frequency));
     }
-    let mut calls = join_all(lobbies.iter_mut().zip(&tones).map(
-        |((ws, gateway), (id, _))| async move {
+    let stagger_rtc = std::env::var("DUIPIN_TEST_STAGGER_RTC").as_deref() == Ok("1");
+    let mut calls = join_all(lobbies.iter_mut().zip(&tones).enumerate().map(
+        |(player, ((ws, gateway), (id, _)))| async move {
             let token = ticket(ws, room_id).await?;
+            if stagger_rtc {
+                // Change the RTC setup overlap while keeping the UDP tunnel,
+                // synthetic feeds and marker schedule identical.
+                tokio::time::sleep(Duration::from_millis(350 * player as u64)).await;
+            }
             let url = format!("ws://127.0.0.1:{gateway}");
-            timeout(Duration::from_secs(25), join_microphone(&url, &token))
+            rtp_trace::phase("rtc-start", player);
+            let result = timeout(Duration::from_secs(25), join_microphone(&url, &token))
                 .await
                 .map_err(|_| format!("{id} timed out joining LiveKit"))?
-                .map_err(|e| format!("{id} LiveKit join: {e}"))
+                .map_err(|e| format!("{id} LiveKit join: {e}"))?;
+            rtp_trace::phase("rtc-ready", player);
+            Ok::<_, String>(result)
         },
     ))
     .await;
@@ -844,7 +902,10 @@ async fn exercise_four_players(
         .enumerate()
         .map(|(index, (id, _))| (id.as_str(), format!("player {} in voice", index + 1)))
         .collect();
-    let probe = Arc::new(AudioProbe::default());
+    let probe = Arc::new(AudioProbe {
+        long_run: std::env::var("DUIPIN_TEST_LONG_VOICE_PROBE").as_deref() == Ok("1"),
+        ..Default::default()
+    });
     let mut feeds = JoinSet::new();
     let exercise = async {
         let tones = &tones;
@@ -879,7 +940,10 @@ async fn exercise_four_players(
         let chat = async {
             chat_start.wait().await;
             probe.schedule();
-            println!("measuring four active PCM senders for {OBSERVATION_MS} ms");
+            println!(
+                "measuring four active PCM senders for {} ms (staggered RTC start: {stagger_rtc})",
+                probe.observation_ms()
+            );
             let exchanges = lobbies
                 .iter_mut()
                 .zip(&messages)
@@ -898,7 +962,6 @@ async fn exercise_four_players(
             let (decoded, rendered): (Vec<_>, Vec<_>) = directions.into_iter().unzip();
             let decoded = decoded.into_iter().flatten().collect::<Vec<_>>();
             let rendered = rendered.into_iter().flatten().collect::<Vec<_>>();
-            let minimum_delivered = OBSERVATION_MS as usize * 48 * 95 / 100;
             for (sender, (gap, capture)) in probe
                 .max_input_gap_us
                 .iter()
@@ -913,12 +976,12 @@ async fn exercise_four_players(
                     probe.input_frames[sender].load(Ordering::Relaxed),
                 );
             }
-            let decoded = report_probe("decoded", &decoded, minimum_delivered);
+            let decoded = report_probe("decoded", &decoded, probe.observation_ms());
             println!("mixed callback low-level runs describe the entire receiver mix");
-            let rendered = report_probe("mixed callback", &rendered, minimum_delivered);
+            let rendered = report_probe("mixed callback", &rendered, probe.observation_ms());
             let uplink = if tunnel::limited_relay_requested() {
                 let start = probe.schedule().into_std();
-                let end = start + Duration::from_millis(MARKER_WINDOW_MS);
+                let end = start + Duration::from_millis(probe.marker_window_ms());
                 rtp_trace::verify_sfu_uplink(start, end)
             } else {
                 Ok(())
@@ -933,9 +996,12 @@ async fn exercise_four_players(
             result = verification => result,
         }
     };
-    let mut result = timeout(Duration::from_secs(30), exercise)
-        .await
-        .unwrap_or_else(|_| Err("four-player media and chat timed out".into()));
+    let mut result = timeout(
+        Duration::from_millis(probe.observation_ms() + 24_000),
+        exercise,
+    )
+    .await
+    .unwrap_or_else(|_| Err("four-player media and chat timed out".into()));
     probe.stop.store(true, Ordering::Relaxed);
     while let Some(feed) = feeds.join_next().await {
         result = result.and(feed.map_err(err).and_then(|result| result));
@@ -982,6 +1048,9 @@ async fn hear_other_players(
         .filter(|(_, (id, _))| id != listener)
         .collect();
     let mut tracks = Vec::new();
+    let timeline = rtp_trace::timeline_requested();
+    let mut samplers = JoinSet::new();
+    let mut warmup = JoinSet::new();
     while !pending.is_empty() {
         let event = timeout(Duration::from_secs(12), events.recv())
             .await
@@ -998,7 +1067,37 @@ async fn hear_other_players(
                     .position(|(_, (id, _))| *id == participant.identity().as_str())
                 {
                     let (sender, (id, frequency)) = pending.swap_remove(index);
-                    tracks.push((track, id, *frequency, sender));
+                    rtp_trace::marker(
+                        "rtc-subscribed",
+                        sender,
+                        Some(receiver),
+                        0,
+                        Instant::now().into_std(),
+                    );
+                    if timeline {
+                        samplers.spawn(sample_inbound_timeline(track.clone(), sender, receiver));
+                    }
+                    let warmup_track = track.clone();
+                    let frequency = *frequency;
+                    warmup.spawn(async move {
+                        timeout(
+                            Duration::from_secs(8),
+                            verify_tone(&warmup_track, frequency),
+                        )
+                        .await
+                        .map_err(|_| {
+                            format!("player {} did not hear player {}", receiver + 1, sender + 1)
+                        })??;
+                        rtp_trace::marker(
+                            "first-tone",
+                            sender,
+                            Some(receiver),
+                            0,
+                            Instant::now().into_std(),
+                        );
+                        Ok::<_, String>(())
+                    });
+                    tracks.push((track, id, frequency, sender));
                 }
             }
             RoomEvent::Disconnected { reason } => {
@@ -1007,13 +1106,10 @@ async fn hear_other_players(
             _ => {}
         }
     }
-    try_join_all(tracks.iter().map(|(track, id, frequency, _)| async move {
-        timeout(Duration::from_secs(8), verify_tone(track, *frequency))
-            .await
-            .map_err(|_| format!("{listener} did not hear {id} at {frequency} Hz"))?
-    }))
-    .await?;
-    let baseline = if std::env::var("DUIPIN_TEST_RTC_STATS").as_deref() == Ok("1") {
+    while let Some(result) = warmup.join_next().await {
+        result.map_err(err)??;
+    }
+    let baseline = if !timeline && std::env::var("DUIPIN_TEST_RTC_STATS").as_deref() == Ok("1") {
         Some(
             try_join_all(
                 tracks
@@ -1042,6 +1138,7 @@ async fn hear_other_players(
     }));
     let rendered = measure_playout(playback, receiver, probe.clone(), senders);
     let paths = tokio::try_join!(decoded, rendered)?;
+    samplers.shutdown().await;
     if let Some(baseline) = baseline {
         let final_stats = try_join_all(
             tracks
@@ -1076,6 +1173,18 @@ async fn hear_other_players(
         }
     }
     Ok(paths)
+}
+
+async fn sample_inbound_timeline(track: RemoteAudioTrack, sender: usize, receiver: usize) {
+    let mut interval = tokio::time::interval(TIMELINE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        // A subscribed track can predate its first inbound RTP stats.
+        if let Ok(stats) = inbound_audio_stats(&track).await {
+            rtp_trace::rtc(sender, receiver, stats);
+        }
+    }
 }
 
 async fn inbound_audio_stats(track: &RemoteAudioTrack) -> Result<InboundRtpStats> {

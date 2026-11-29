@@ -614,7 +614,7 @@ struct SpeakerControl {
 
 impl SpeakerControl {
     fn request(&self, gain: f32) -> bool {
-        if self.failed.load(Ordering::Relaxed) {
+        if !self.state.active() || self.failed.load(Ordering::Relaxed) {
             return false;
         }
         self.preview.store(gain.to_bits(), Ordering::Relaxed);
@@ -1016,6 +1016,15 @@ async fn process(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_stopped_call_output_rejects_speaker_preview() {
+        let output = SpeakerControl::default();
+        output.state.set_active(true);
+        assert!(output.request(1.0));
+        output.state.set_active(false);
+        assert!(!output.request(1.0));
+    }
+
     #[tokio::test]
     async fn both_stream_callbacks_are_required_and_startup_faults_win() {
         let state = StreamState::default();
@@ -1072,6 +1081,7 @@ mod tests {
     #[test]
     fn failed_output_rejects_speaker_preview_requests() {
         let output = SpeakerControl::default();
+        output.state.set_active(true);
         assert!(output.request(0.5));
         assert_eq!(output.preview.swap(0, Ordering::Relaxed), 0.5f32.to_bits());
 

@@ -36,10 +36,16 @@ pub(super) struct Media {
     secret: String,
     base: Url,
     client: reqwest::Client,
+    stop: watch::Receiver<bool>,
+    failed: watch::Receiver<bool>,
 }
 
 impl Media {
-    pub fn new(c: &Config) -> Result<Self, String> {
+    pub fn new(
+        c: &Config,
+        stop: watch::Receiver<bool>,
+        failed: watch::Receiver<bool>,
+    ) -> Result<Self, String> {
         let base = Url::parse(&c.livekit_http_url).map_err(|e| e.to_string())?;
         if base.scheme() != "http"
             || !base
@@ -62,7 +68,26 @@ impl Media {
             secret: c.livekit_secret.clone(),
             base,
             client,
+            stop,
+            failed,
         })
+    }
+
+    pub(super) fn has_failed(&self) -> bool {
+        *self.failed.borrow()
+    }
+
+    pub(super) fn is_available(&self) -> bool {
+        !*self.stop.borrow() && !self.has_failed()
+    }
+
+    async fn wait_unavailable(&self) {
+        let mut stop = self.stop.clone();
+        let mut failed = self.failed.clone();
+        tokio::select! {
+            _ = stop.wait_for(|stopped| *stopped) => (),
+            _ = failed.wait_for(|failed| *failed) => (),
+        }
     }
 
     pub(super) fn token(
@@ -148,34 +173,45 @@ impl Media {
 
 pub(super) fn cleanup(state: &Shared, core: &mut Core, id: String, membership: Membership) {
     drop(membership.revoked);
-    if *state.stop.borrow() || !core.pending.insert(id.clone()) {
+    if !state.media.is_available() || !core.pending.insert(id.clone()) {
         return;
     }
     let admission = membership.admission;
     let room = core.room_id.clone();
     let weak = std::sync::Arc::downgrade(&state.core);
     let media = state.media.clone();
-    let mut stop = state.stop.clone();
+    let stop = state.stop.clone();
     tokio::spawn(async move {
+        let unavailable = media.wait_unavailable();
+        tokio::pin!(unavailable);
         let _admission = tokio::select! {
             biased;
-            _ = stop.wait_for(|stopped| *stopped) => return,
+            _ = &mut unavailable => return,
             admission = admission.lock() => admission,
         };
         let mut delay = Duration::from_millis(200);
-        while weak.strong_count() > 0 && !*stop.borrow() {
-            if media.remove(&room, &id).await {
+        while weak.strong_count() > 0 {
+            let removed = tokio::select! {
+                biased;
+                _ = &mut unavailable => return,
+                removed = media.remove(&room, &id) => removed,
+            };
+            if removed {
                 if let Some(core) = weak.upgrade() {
-                    let state = Shared { core, media, stop };
+                    let state = Shared {
+                        core,
+                        media: media.clone(),
+                        stop,
+                    };
                     let mut core = state.core.lock().await;
                     core.pending.remove(&id);
-                    if !*state.stop.borrow() {
+                    if state.media.is_available() {
                         state.refresh_voice(&mut core);
                     }
                 }
                 return;
             }
-            tokio::select! { _ = sleep(delay) => (), _ = stop.changed() => break }
+            tokio::select! { _ = sleep(delay) => (), _ = &mut unavailable => return }
             delay = (delay * 2).min(Duration::from_secs(5));
         }
     });
@@ -216,7 +252,7 @@ pub(super) async fn gateway(
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, StatusCode> {
-    if *state.stop.borrow() {
+    if !state.media.is_available() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let validate = match uri.path() {
@@ -246,28 +282,23 @@ pub(super) async fn gateway(
     let token = token.ok_or(StatusCode::UNAUTHORIZED)?;
     let claims = state.media.claims(&token)?;
     let core = state.core.lock().await;
-    if *state.stop.borrow() {
+    if !state.media.is_available() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let (_, membership) = claims.current(&core)?;
     if validate {
         drop(core);
-        let response = state
-            .media
-            .client
-            .get(url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        return Ok((
-            response.status(),
-            response
-                .bytes()
-                .await
-                .map_err(|_| StatusCode::BAD_GATEWAY)?,
-        )
-            .into_response());
+        return tokio::select! {
+            biased;
+            _ = state.media.wait_unavailable() => Err(StatusCode::SERVICE_UNAVAILABLE),
+            response = async {
+                let response = state.media.client.get(url).bearer_auth(&token).send()
+                    .await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+                let status = response.status();
+                let body = response.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+                Ok((status, body).into_response())
+            } => response,
+        };
     }
     let ws = ws.map_err(|_| StatusCode::BAD_REQUEST)?;
     let admission = membership.admission.clone();
@@ -285,10 +316,10 @@ pub(super) async fn gateway(
     );
     let upstream = timeout(Duration::from_secs(3), async {
         let admission = admission.lock_owned().await;
-        let mut stop = state.stop.clone();
+        let media = state.media.clone();
         {
             let core = state.core.lock().await;
-            if *stop.borrow() {
+            if !media.is_available() {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
             claims.current(&core)?;
@@ -298,7 +329,7 @@ pub(super) async fn gateway(
             let _admission = admission;
             tokio::select! {
                 biased;
-                _ = stop.wait_for(|stopped| *stopped) => Err(StatusCode::SERVICE_UNAVAILABLE),
+                _ = media.wait_unavailable() => Err(StatusCode::SERVICE_UNAVAILABLE),
                 result = timeout(SFU_ADMISSION_LIMIT, connect_async(request)) => result
                     .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
                     .map(|(upstream, _)| upstream)
@@ -312,7 +343,7 @@ pub(super) async fn gateway(
     .map_err(|_| StatusCode::GATEWAY_TIMEOUT)??;
     let (revoked, playback) = {
         let core = state.core.lock().await;
-        if *state.stop.borrow() {
+        if !state.media.is_available() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let (member, membership) = claims.current(&core)?;

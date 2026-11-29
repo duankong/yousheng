@@ -1,4 +1,5 @@
 use super::Session;
+use serde::Serialize;
 use std::{future::Future, sync::Arc};
 use tokio::sync::{watch, Mutex, MutexGuard, RwLock};
 
@@ -25,6 +26,22 @@ pub(super) struct RoomOpening<'a> {
 }
 
 pub(super) struct RoomInstall<'a>(&'a RoomState);
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(super) enum JoinError {
+    Failed(String),
+    ConfirmationRequired {
+        #[serde(rename = "confirmationRequired")]
+        session_id: String,
+    },
+}
+
+impl From<String> for JoinError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
 
 impl Default for RoomState {
     fn default() -> Self {
@@ -108,13 +125,45 @@ impl RoomState {
     pub(super) async fn replace(
         &self,
         opening: &RoomOpening<'_>,
+        confirmed_host: Option<&str>,
         publish: impl FnOnce() -> Session,
-    ) -> Result<(), String> {
+    ) -> Result<(), JoinError> {
         let mut slot = opening
             .prepare(async { Ok(self.current.write().await) })
             .await?;
-        opening.drain(&mut slot).await?;
-        opening.publish(|| *slot = Some(publish()))
+        let host = slot
+            .as_ref()
+            .and_then(|session| session.host.as_ref().map(|host| (&session.id, host)));
+        if let Some(confirmed) = confirmed_host {
+            if host.is_none_or(|(id, _)| id.as_str() != confirmed) {
+                return Err("房间已切换，请重新确认".to_owned().into());
+            }
+        }
+        if let Some((id, host)) = host {
+            opening
+                .prepare(async {
+                    Ok(host
+                        .commit_handoff(|occupied| {
+                            opening.commit_handoff(|| {
+                                if occupied && confirmed_host.is_none() {
+                                    return Err(JoinError::ConfirmationRequired {
+                                        session_id: id.clone(),
+                                    });
+                                }
+                                Ok(())
+                            })
+                        })
+                        .await)
+                })
+                .await??;
+        } else {
+            opening.commit_handoff(|| Ok::<(), JoinError>(()))?;
+        }
+        if let Some(session) = slot.take() {
+            session.close().await;
+        }
+        opening.publish(|| *slot = Some(publish()))?;
+        Ok(())
     }
 
     pub(super) async fn leave(&self, session_id: &str) -> Result<(), String> {
@@ -210,24 +259,32 @@ impl Drop for RoomInstall<'_> {
 
 impl RoomOpening<'_> {
     pub(super) async fn drain(&self, slot: &mut Option<Session>) -> Result<(), String> {
-        let mut session = None;
-        let mut result: Result<(), String> = Ok(());
-        self.state.intent.send_if_modified(|intent| {
-            if matches!(intent, RoomIntent::Hosting(id) | RoomIntent::Joining(id) if Arc::ptr_eq(id, &self.id))
-            {
-                session = slot.take();
-                *intent = RoomIntent::HandingOff(self.id.clone());
-                true
-            } else {
-                result = Err(Self::cancellation(intent).into());
-                false
-            }
-        });
-        result?;
-        if let Some(session) = session {
+        self.commit_handoff(|| Ok::<(), String>(()))?;
+        if let Some(session) = slot.take() {
             session.close().await;
         }
         Ok(())
+    }
+
+    fn commit_handoff<E: From<String>>(
+        &self,
+        authorize: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut result = Ok(());
+        self.state.intent.send_if_modified(|intent| {
+            if matches!(intent, RoomIntent::Hosting(id) | RoomIntent::Joining(id) if Arc::ptr_eq(id, &self.id))
+            {
+                result = authorize();
+                if result.is_ok() {
+                    *intent = RoomIntent::HandingOff(self.id.clone());
+                    return true;
+                }
+            } else {
+                result = Err(Self::cancellation(intent).to_owned().into());
+            }
+            false
+        });
+        result
     }
 
     pub(super) async fn prepare<T>(
@@ -365,9 +422,61 @@ mod tests {
 
         assert!(rooms.cancel_join("joining"));
         assert!(rooms
-            .replace(&opening, || panic!("canceled admission was activated"))
+            .replace(&opening, None, || panic!(
+                "canceled admission was activated"
+            ))
             .await
             .is_err());
+        assert_eq!(rooms.current.read().await.as_ref().unwrap().id, "active");
+    }
+
+    #[tokio::test]
+    async fn cancel_while_waiting_for_host_core_never_stops_admission() {
+        let (stop, stopping) = watch::channel(false);
+        let (_, room) = crate::lobby::router_with_shutdown(
+            crate::lobby::Config {
+                owner_identity: "a".repeat(64),
+                owner_nickname: "Host".into(),
+                invite_key: "test-invite-secret".into(),
+                livekit_key: "test-key".into(),
+                livekit_secret: "test-livekit-secret".into(),
+                livekit_http_url: "http://127.0.0.1:9".into(),
+            },
+            stopping,
+        )
+        .unwrap();
+        let core = room.hold_core_for_test().await;
+        let rooms = RoomState::default();
+        let opening = rooms.begin_join("joining", host()).await.unwrap();
+        let mut handoff = Box::pin(
+            opening.prepare(room.commit_stop(&stop, |_| opening.commit_handoff(|| Ok(())))),
+        );
+        assert!(futures_util::poll!(&mut handoff).is_pending());
+
+        assert!(rooms.cancel_join("joining"));
+        assert!(matches!(
+            futures_util::poll!(&mut handoff),
+            Poll::Ready(Err(ref error)) if error == "已取消加入房间"
+        ));
+        drop(handoff);
+        drop(core);
+        assert!(!*stop.borrow());
+    }
+
+    #[tokio::test]
+    async fn confirmation_for_a_previous_room_cannot_authorize_replacement() {
+        let rooms = RoomState::default();
+        *rooms.current.write().await = Some(session("active"));
+        let opening = rooms.begin_join("joining", host()).await.unwrap();
+
+        assert!(matches!(
+            rooms
+                .replace(&opening, Some("previous"), || panic!(
+                    "stale confirmation accepted"
+                ))
+                .await,
+            Err(JoinError::Failed(_))
+        ));
         assert_eq!(rooms.current.read().await.as_ref().unwrap().id, "active");
     }
 
@@ -379,7 +488,7 @@ mod tests {
         *rooms.current.write().await = Some(active);
         let opening = rooms.begin_join("joining", host()).await.unwrap();
         opening.prepare(ready(Ok(()))).await.unwrap();
-        let mut replacing = Box::pin(rooms.replace(&opening, || session("joining")));
+        let mut replacing = Box::pin(rooms.replace(&opening, None, || session("joining")));
         assert!(futures_util::poll!(&mut replacing).is_pending());
 
         assert!(!rooms.cancel_join("joining"));
@@ -421,10 +530,13 @@ mod tests {
         rooms.leave("active").await.unwrap();
         let second = rooms.begin_join("joining", host()).await.unwrap();
         second.prepare(ready(Ok(()))).await.unwrap();
-        rooms.replace(&second, || session("next")).await.unwrap();
+        rooms
+            .replace(&second, None, || session("next"))
+            .await
+            .unwrap();
 
         assert!(rooms
-            .replace(&first, || panic!("stale admission was activated"))
+            .replace(&first, None, || panic!("stale admission was activated"))
             .await
             .is_err());
         assert_eq!(rooms.current.read().await.as_ref().unwrap().id, "next");
@@ -439,7 +551,7 @@ mod tests {
         let opening = rooms.begin_join("joining", host()).await.unwrap();
         opening.prepare(ready(Ok(()))).await.unwrap();
         let mut replacing =
-            Box::pin(rooms.replace(&opening, || panic!("room activated after exit")));
+            Box::pin(rooms.replace(&opening, None, || panic!("room activated after exit")));
         assert!(futures_util::poll!(&mut replacing).is_pending());
         assert!(rooms.current.try_read().is_err());
 
@@ -449,7 +561,10 @@ mod tests {
             Err("房间状态已变化，请重新确认安装")
         );
         allow_cleanup.send(()).unwrap();
-        assert_eq!(replacing.await.unwrap_err(), "软件正在退出");
+        assert!(matches!(
+            replacing.await,
+            Err(JoinError::Failed(error)) if error == "软件正在退出"
+        ));
         rooms.shutdown().await;
         assert!(rooms.current.read().await.is_none());
     }

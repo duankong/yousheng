@@ -17,9 +17,14 @@ export function useAudioControls(preferences: Ref<Preferences | undefined>) {
   const writeErrors = reactive(new Map<keyof AudioSettings, string>())
   const previewError = ref('')
   const error = computed(() => writeErrors.values().next().value ?? previewError.value)
+  const shortcutError = computed(() => preferences.value?.shortcutError ?? '')
+  const monitoring = ref(false)
+  const monitorError = ref('')
   const peerChanges = reactive(new Map<string, PeerSettings>())
   let timer: ReturnType<typeof setTimeout> | undefined
   let writing: Promise<boolean> | undefined
+  let monitorQueue = Promise.resolve()
+  let monitorRevision = 0
   let flushRequested = false
   let speakerGainBefore: number | undefined
   let speakerRevision = 0
@@ -35,10 +40,10 @@ export function useAudioControls(preferences: Ref<Preferences | undefined>) {
           const prefs = preferences.value
           if (!prefs) throw new Error('个人设置尚未就绪')
           const audio = { ...prefs.audio, ...patch }
-          await invoke('set_audio', { audio })
+          const shortcutProblem = await invoke<string | null>('set_audio', { audio })
           if (preferences.value) {
             preferences.value.audio = { ...preferences.value.audio, ...patch }
-            preferences.value.shortcutError = null
+            preferences.value.shortcutError = shortcutProblem
           }
           for (const key of keys) writeErrors.delete(key)
         } catch (reason) {
@@ -68,6 +73,21 @@ export function useAudioControls(preferences: Ref<Preferences | undefined>) {
 
   function flush() {
     return savePending(true)
+  }
+
+  function monitorMicrophone(active: boolean) {
+    const revision = ++monitorRevision
+    monitoring.value = false
+    monitorError.value = ''
+    monitorQueue = monitorQueue.then(async () => {
+      if (revision !== monitorRevision) return
+      try {
+        await invoke('monitor_microphone', { active })
+        if (revision === monitorRevision) monitoring.value = active
+      } catch (reason) {
+        if (active && revision === monitorRevision) monitorError.value = String(reason)
+      }
+    })
   }
 
   function change<K extends keyof AudioSettings>(key: K, value: AudioSettings[K], dragging = false) {
@@ -123,7 +143,10 @@ export function useAudioControls(preferences: Ref<Preferences | undefined>) {
     } finally { peerChanges.delete(id) }
   }
 
-  return reactive({ current, effective, error, change, flush, finishGain, peerSettings, peerSaving, savePeer })
+  return reactive({
+    current, effective, error, shortcutError, monitoring, monitorError, monitorMicrophone,
+    change, flush, finishGain, peerSettings, peerSaving, savePeer,
+  })
 }
 
 export type AudioControls = ReturnType<typeof useAudioControls>

@@ -38,9 +38,9 @@ async function createLobby(overrides = {}) {
     leave_lobby() {},
     ...overrides,
   }
-  function open({ sessionId }) {
+  function open(args) {
     const reply = Promise.withResolvers()
-    openings.push({ id: sessionId, reply })
+    openings.push({ id: args.sessionId, args, reply })
     return reply.promise
   }
   let mounted
@@ -71,11 +71,12 @@ async function createLobby(overrides = {}) {
       preserveChat = chat.preserve
       return chat
     },
-    open(invite) {
-      const connected = lobby.connect(invite)
-      const { id, reply } = openings.at(-1)
+    open(invite, confirmedHostSessionId) {
+      const connected = lobby.connect(invite, confirmedHostSessionId)
+      const { id, args, reply } = openings.at(-1)
       return {
         id,
+        args,
         connected,
         accept: snapshot => reply.resolve({ id, isHost: !invite, invite: invite ?? 'local', snapshot }),
         reject: reply.reject,
@@ -214,6 +215,28 @@ test('a join continues when cancellation arrives after the room handoff', async 
   assert.equal(lobby.joinStatus.value, undefined)
 })
 
+test('an empty room that gained a guest can prompt again without losing its session', async () => {
+  const { lobby, open } = await createLobby()
+  const current = open()
+  current.accept(snapshot([]))
+  await current.connected
+
+  const candidate = open('another-room')
+  assert.equal(candidate.args.confirmedHostSessionId, undefined)
+  candidate.reject({ confirmationRequired: current.id })
+  assert.equal(await candidate.connected, false)
+  assert.equal(lobby.session.value.id, current.id)
+  assert.equal(lobby.error.value, '')
+  assert.equal(lobby.confirmHostSession.value, current.id)
+
+  const confirmed = open('another-room', lobby.confirmHostSession.value)
+  assert.equal(confirmed.args.invite, 'another-room')
+  assert.equal(confirmed.args.confirmedHostSessionId, current.id)
+  confirmed.accept(snapshot([]))
+  assert.equal(await confirmed.connected, true)
+  assert.equal(lobby.confirmHostSession.value, undefined)
+})
+
 test('explicit leave settles a waiting join and then exits the current room', async () => {
   const calls = []
   const { lobby, open } = await createLobby({
@@ -338,4 +361,37 @@ test('preview errors stay separate from live voice status', async () => {
   push('voice-preview-error', '')
   assert.equal(lobby.previewError.value, '')
   assert.equal(lobby.inVoice.value, true)
+})
+
+test('room voice failure overrides late local status and stays scoped to the room', async () => {
+  const retries = []
+  const { lobby, open, emit, push } = await createLobby({
+    lobby_action: args => retries.push(args),
+  })
+  const first = open('first')
+  first.accept(snapshot([]))
+  await first.connected
+  push('voice-status', { state: 'connected' })
+
+  const failure = 'The host voice service stopped'
+  const failed = { ...snapshot([]), voiceUnavailable: failure }
+  emit(first.id, failed)
+  push('voice-status', { state: 'connected' })
+  assert.deepEqual(lobby.voice.value, { state: 'failed', message: failure })
+  assert.equal(lobby.inVoice.value, false)
+  assert.equal(lobby.canRetryVoice?.value, false)
+  await lobby.retryVoice()
+  assert.equal(retries.length, 0)
+
+  const next = open('next')
+  next.accept(snapshot([]))
+  await next.connected
+  push('voice-status', { state: 'connected' })
+  emit(first.id, failed)
+  assert.deepEqual(lobby.voice.value, { state: 'connected' })
+  assert.equal(lobby.inVoice.value, true)
+  push('voice-status', { state: 'disconnected' })
+  assert.equal(lobby.canRetryVoice.value, true)
+  await lobby.retryVoice()
+  assert.deepEqual(retries, [{ sessionId: next.id, action: { type: 'retryVoice' } }])
 })

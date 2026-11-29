@@ -472,12 +472,13 @@ async fn run_host(
             let socket = if let Some(flow) = flows.get(id) {
                 flow.socket.clone()
             } else {
-                let socket = Arc::new(
-                    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-                        .await
-                        .map_err(err)?,
-                );
-                socket.connect(media).await.map_err(err)?;
+                let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
+                    continue;
+                };
+                if socket.connect(media).await.is_err() {
+                    continue;
+                }
+                let socket = Arc::new(socket);
                 let receiving = socket.clone();
                 let outgoing = outgoing.clone();
                 let receiver = tokio::spawn(async move {
@@ -486,7 +487,11 @@ async fn run_host(
                         tokio::select! {
                             _=outgoing.conn.closed()=>break,
                             received=receiving.recv(&mut buf)=>{
-                                let Ok(n)=received else{break};
+                                let n = match received {
+                                    Ok(n) => n,
+                                    Err(e) if udp_peer_unavailable(&e) => continue,
+                                    Err(_) => break,
+                                };
                                 #[cfg(test)]
                                 crate::scenario_tests::rtp_trace::packet("sfu-out", peer, id, &buf[..n]);
                                 if outgoing.send(id,&buf[..n]).is_err(){break}
@@ -506,12 +511,21 @@ async fn run_host(
             #[cfg(test)]
             crate::scenario_tests::rtp_trace::packet("sfu-in", peer, id, &packet[2..]);
             media_counters.udp_receive.record(packet.len() - 2);
-            socket.send(&packet[2..]).await.map_err(err)?;
+            // Local SFU socket errors affect media only. The QUIC connection
+            // still carries the room WebSocket and text chat.
+            let _ = socket.send(&packet[2..]).await;
         }
     }
     .await;
     streams.abort();
     result
+}
+
+fn udp_peer_unavailable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
+    )
 }
 
 async fn pipe(tcp: TcpStream, tx: iroh::endpoint::SendStream, rx: iroh::endpoint::RecvStream) {
@@ -751,7 +765,7 @@ impl GuestEndpoint {
                             Ok(packet) => packet,
                             // A late packet to a closed WebRTC port can report a peer
                             // error on this shared socket's next receive (WSAECONNRESET).
-                            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused) => continue,
+                            Err(e) if udp_peer_unavailable(&e) => continue,
                             Err(_) => break,
                         };
                         if !matches!(source,SocketAddr::V4(v) if *v.ip()==ip || v.ip().is_loopback()) {continue}

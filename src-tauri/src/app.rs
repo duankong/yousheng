@@ -21,7 +21,7 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 mod rooms;
 mod updates;
 
-use rooms::RoomState;
+use rooms::{JoinError, RoomState};
 
 struct Session {
     id: String,
@@ -256,7 +256,8 @@ async fn join_lobby(
     state: State<'_, Desktop>,
     session_id: String,
     invite: String,
-) -> Result<ConnectionInfo, String> {
+    confirmed_host_session_id: Option<String>,
+) -> Result<ConnectionInfo, JoinError> {
     let invite = invite.trim().to_owned();
     let ticket = Ticket::parse(&invite)?;
     let host_id = ticket.address.id;
@@ -293,14 +294,14 @@ async fn join_lobby(
         Ok(accepted) => accepted,
         Err(error) => {
             guest.close().await;
-            return Err(error);
+            return Err(error.into());
         }
     };
     let snapshot = accepted.snapshot().clone();
     let mut candidate = Some((guest, accepted));
     if let Err(error) = state
         .rooms
-        .replace(&opening, || {
+        .replace(&opening, confirmed_host_session_id.as_deref(), || {
             let (guest, accepted) = candidate.take().expect("prepared guest");
             diagnostics.mark(RoomPhase::Ready);
             Session {
@@ -569,15 +570,21 @@ async fn set_audio(
     app: AppHandle,
     state: State<'_, Desktop>,
     audio: AudioSettings,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let mut profile = state.profile.lock().await;
     let old = profile.settings.audio.clone();
-    let before = if profile.settings.shortcut_error.is_some() {
-        None
+    let shortcut_changed = (old.mode == "ptt" || audio.mode == "ptt")
+        && (old.mode != audio.mode || old.shortcut != audio.shortcut);
+    let (before, after) = if shortcut_changed {
+        let before = if profile.settings.shortcut_error.is_some() {
+            None
+        } else {
+            shortcut(&old)?
+        };
+        (before, shortcut(&audio)?)
     } else {
-        shortcut(&old)?
+        (None, None)
     };
-    let after = shortcut(&audio)?;
     if before != after {
         if let Some(new) = after {
             app.global_shortcut()
@@ -589,7 +596,9 @@ async fn set_audio(
         state.voice.configure(audio.clone()).await?;
         let mut next = profile.settings.clone();
         next.audio = audio;
-        next.shortcut_error = None;
+        if shortcut_changed {
+            next.shortcut_error = None;
+        }
         profile.save(next)
     }
     .await;
@@ -608,7 +617,7 @@ async fn set_audio(
             let _ = app.global_shortcut().unregister(key);
         }
     }
-    Ok(())
+    Ok(profile.settings.shortcut_error.clone())
 }
 fn shortcut(settings: &AudioSettings) -> Result<Option<Shortcut>, String> {
     if settings.mode != "ptt" {

@@ -12,6 +12,7 @@ export interface Snapshot {
   ownerId: string
   ownerNickname: string
   selfId: string
+  voiceUnavailable?: string
   members: Member[]
   messages: { id: string; authorId: string; authorName: string; text: string; time: number }[]
 }

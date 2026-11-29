@@ -28,6 +28,7 @@ use tokio::{
 use uuid::Uuid;
 
 pub(crate) const ROOM_PROTOCOL: u64 = 2;
+const VOICE_SERVICE_FAILED: &str = "房主的语音服务已退出，请房主重新开启房间。文字聊天仍可使用。";
 
 pub struct Config {
     pub owner_identity: String,
@@ -84,16 +85,35 @@ fn player_id(secret: &str) -> Result<String, &'static str> {
     Ok(format!("{:x}", Sha256::digest(secret.as_bytes())))
 }
 
-pub(crate) struct RoomControl(Arc<Mutex<Core>>);
+#[derive(Clone)]
+pub(crate) struct RoomControl(Arc<Mutex<Core>>, watch::Sender<bool>);
 
 impl RoomControl {
-    pub(crate) async fn stop_if_empty(&self, stop: &watch::Sender<bool>) -> Result<(), String> {
+    #[cfg(test)]
+    pub(crate) async fn hold_core_for_test(&self) -> impl Sized + '_ {
+        self.0.lock().await
+    }
+
+    pub(crate) async fn commit_stop<E>(
+        &self,
+        stop: &watch::Sender<bool>,
+        commit: impl FnOnce(bool) -> Result<(), E>,
+    ) -> Result<(), E> {
         let core = self.0.lock().await;
-        if core.members.keys().any(|id| id != &core.owner) {
-            return Err("房间里还有好友，请先关闭房间再安装更新".into());
-        }
+        // Login and stopping share this lock so no guest can arrive after the check.
+        commit(core.members.keys().any(|id| id != &core.owner))?;
         stop.send_replace(true);
         Ok(())
+    }
+
+    pub(crate) async fn stop_if_empty(&self, stop: &watch::Sender<bool>) -> Result<(), String> {
+        self.commit_stop(stop, |occupied| {
+            if occupied {
+                return Err("房间里还有好友，请先关闭房间再安装更新".into());
+            }
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -101,7 +121,8 @@ pub(crate) fn router_with_shutdown(
     config: Config,
     stop: watch::Receiver<bool>,
 ) -> Result<(Router, RoomControl), String> {
-    let media = Media::new(&config)?;
+    let (voice_failure, failed) = watch::channel(false);
+    let media = Media::new(&config, stop.clone(), failed)?;
     let owner = player_id(&config.owner_identity)?;
     if config.invite_key.len() < 16 {
         return Err("邀请凭证长度不足".into());
@@ -120,13 +141,27 @@ pub(crate) fn router_with_shutdown(
         media,
         stop,
     };
-    let control = RoomControl(state.core.clone());
+    let control = RoomControl(state.core.clone(), voice_failure);
     let router = Router::new()
         .route("/ws", get(upgrade))
         .route("/rtc", get(media::gateway))
         .route("/rtc/{*rest}", get(media::gateway))
         .with_state(state);
     Ok((router, control))
+}
+
+impl RoomControl {
+    pub(crate) async fn mark_voice_unavailable(&self, stop: &watch::Receiver<bool>) {
+        let mut core = self.0.lock().await;
+        if *stop.borrow() || self.1.send_replace(true) {
+            return;
+        }
+        core.pending.clear();
+        for member in core.members.values_mut() {
+            member.membership = None;
+        }
+        core.notify();
+    }
 }
 
 async fn upgrade(State(state): State<Shared>, ws: WebSocketUpgrade) -> Response {
@@ -316,7 +351,9 @@ impl Core {
 
 impl Shared {
     fn refresh_voice(&self, core: &mut Core) {
-        let active = core.members.len() >= 2 && core.members.contains_key(&core.owner);
+        let active = self.media.is_available()
+            && core.members.len() >= 2
+            && core.members.contains_key(&core.owner);
         let mut revoked = Vec::new();
         for (id, member) in &mut core.members {
             if active {
@@ -405,7 +442,10 @@ async fn socket(mut ws: WebSocket, state: Shared) {
                 let core = state.core.lock().await;
                 if !core.active(&id, session) { break; }
                 if *stop.borrow() { continue; }
-                let snapshot = core.snapshot(&id, sent_avatar_revision, &mut last_message);
+                let mut snapshot = core.snapshot(&id, sent_avatar_revision, &mut last_message);
+                if state.media.has_failed() {
+                    snapshot["voiceUnavailable"] = json!(VOICE_SERVICE_FAILED);
+                }
                 sent_avatar_revision = Some(core.avatar_revision);
                 let member = &core.members[&id];
                 let epoch = member.membership.as_ref().map(|m| m.epoch.clone());
@@ -442,6 +482,9 @@ async fn socket(mut ws: WebSocket, state: Shared) {
                 if *stop.borrow() { continue; }
                 let result = op.and_then(|op| {
                     let retry = matches!(&op, Op::RetryVoice);
+                    if retry && state.media.has_failed() {
+                        return Err(VOICE_SERVICE_FAILED);
+                    }
                     core.apply(&id, op)?;
                     retry_voice |= retry;
                     Ok(())

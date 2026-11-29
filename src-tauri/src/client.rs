@@ -98,6 +98,8 @@ struct WireSnapshot<'a> {
     owner_id: &'a str,
     owner_nickname: &'a str,
     self_id: &'a str,
+    #[serde(default)]
+    voice_unavailable: Option<&'a str>,
     #[serde(borrow)]
     members: Vec<WireMember<'a>>,
 }
@@ -151,6 +153,7 @@ fn decode_snapshot(
     ];
     let mut member_ids = HashSet::with_capacity(snapshot.members.len());
     if room_fields.iter().any(|field| field.is_empty())
+        || snapshot.voice_unavailable.is_some_and(str::is_empty)
         || room.is_some_and(|expected| expected != snapshot.room_id)
         || snapshot.members.iter().any(|member| {
             member.id.is_empty() || member.name.is_empty() || !member_ids.insert(member.id)

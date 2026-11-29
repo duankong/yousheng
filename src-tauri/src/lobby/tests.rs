@@ -238,6 +238,59 @@ async fn room_refuses_an_update_shutdown_with_guests_and_rejects_an_inflight_joi
 }
 
 #[tokio::test]
+async fn handoff_checks_new_members_and_closes_admission_only_after_commit() {
+    let room = TestRoom::start(config()).await;
+    let (mut host, _) = room.login('a', "主机").await;
+    let mut arriving = room.connect().await;
+    arriving
+        .send(Frame::Text(hello('b', "新好友").to_string().into()))
+        .await
+        .unwrap();
+    event(&mut arriving, |v| v["type"] == "snapshot").await;
+
+    assert_eq!(
+        room.control
+            .commit_stop(&room.stop, |occupied| {
+                assert!(occupied);
+                Err("needs confirmation")
+            })
+            .await,
+        Err("needs confirmation")
+    );
+    assert!(!*room.stop.borrow());
+    let mut next = room.connect().await;
+
+    assert_eq!(
+        room.control
+            .commit_stop(&room.stop, |_| Err("cancelled"))
+            .await,
+        Err("cancelled")
+    );
+    assert!(!*room.stop.borrow());
+
+    room.control
+        .commit_stop(&room.stop, |occupied| {
+            assert!(occupied);
+            assert!(!*room.stop.borrow());
+            Ok::<_, ()>(())
+        })
+        .await
+        .unwrap();
+    let _ = next
+        .send(Frame::Text(hello('c', "随后加入").to_string().into()))
+        .await;
+    if let Some(Ok(Frame::Text(text))) = timeout(Duration::from_secs(2), next.next())
+        .await
+        .unwrap()
+    {
+        let next: Value = serde_json::from_str(&text).unwrap();
+        assert_ne!(next["type"], "snapshot");
+    }
+    event(&mut arriving, |v| v["type"] == "offline").await;
+    event(&mut host, |v| v["type"] == "offline").await;
+}
+
+#[tokio::test]
 async fn websocket_rejoin_keeps_chat_live_while_stale_voice_cleanup_finishes() {
     use axum::{http::HeaderMap, routing::post, Json};
     let sf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -623,4 +676,120 @@ async fn two_sockets_observe_profile_changes_without_interrupting_voice_or_chat(
     let updated = event(&mut guest, |v| v["roomName"] == "新房主名 的房间").await;
     assert_eq!(updated["ownerNickname"], "新房主名");
     assert_eq!(updated["ownerId"], guest_state["ownerId"]);
+}
+
+#[tokio::test]
+async fn voice_service_failure_revokes_media_and_preserves_room_chat() {
+    use axum::http::StatusCode;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = config();
+    cfg.livekit_http_url = format!("http://{}", listener.local_addr().unwrap());
+    let (validating, mut in_flight) = tokio::sync::mpsc::channel(1);
+    let sf = Router::new().route(
+        "/rtc/validate",
+        get(move || {
+            let validating = validating.clone();
+            async move {
+                validating.send(()).await.unwrap();
+                std::future::pending::<StatusCode>().await
+            }
+        }),
+    );
+    let sf = tokio::spawn(async move { axum::serve(listener, sf).await.unwrap() });
+    let room = TestRoom::start(cfg).await;
+    let (mut host, host_state) = room.login('a', "主机").await;
+    let (mut guest, _) = room.login('b', "队友").await;
+    let room_id = &host_state["roomId"];
+    let host_token = token(&mut host).await;
+    let guest_token = token(&mut guest).await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let validate = |token: &str| {
+        http.get(format!("{}/rtc/validate", room.http))
+            .bearer_auth(token)
+            .send()
+    };
+    let mut pending = Box::pin(validate(&guest_token));
+    tokio::select! {
+        started = timeout(Duration::from_secs(2), in_flight.recv()) => assert_eq!(started.unwrap(), Some(())),
+        result = pending.as_mut() => panic!("voice validation did not wait: {result:?}"),
+    }
+
+    room.control
+        .mark_voice_unavailable(&room.stop.subscribe())
+        .await;
+    let message = "房主的语音服务已退出，请房主重新开启房间。文字聊天仍可使用。";
+    for socket in [&mut host, &mut guest] {
+        let snapshot = event(socket, |v| v["voiceUnavailable"] == message).await;
+        assert_eq!(snapshot["roomId"], *room_id);
+        assert_eq!(snapshot["members"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            event(socket, |v| v["type"] == "voice").await,
+            json!({"type":"voice","roomId":room_id,"token":null})
+        );
+        send_op(socket, json!({"type":"retryVoice", "requestId":1})).await;
+        assert_eq!(
+            event(socket, |v| v["type"] == "result").await["error"],
+            message
+        );
+    }
+    assert_eq!(
+        timeout(Duration::from_secs(1), pending)
+            .await
+            .expect("in-flight voice validation must be cancelled")
+            .unwrap()
+            .status(),
+        503
+    );
+    for old_token in [&host_token, &guest_token] {
+        assert_eq!(validate(old_token).await.unwrap().status(), 503);
+    }
+    let handshake = connect_async(format!(
+        "{}/rtc/v1?access_token={guest_token}",
+        room.http.replacen("http", "ws", 1)
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(handshake, tokio_tungstenite::tungstenite::Error::Http(response)
+        if response.status() == StatusCode::SERVICE_UNAVAILABLE)
+    );
+
+    send_op(
+        &mut host,
+        json!({"type":"chat","roomId":room_id,"text":"房主仍在线"}),
+    )
+    .await;
+    event(&mut guest, |v| {
+        v["messages"].as_array().is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|message| message["text"] == "房主仍在线")
+        })
+    })
+    .await;
+    send_op(
+        &mut guest,
+        json!({"type":"chat","roomId":room_id,"text":"队友仍在线"}),
+    )
+    .await;
+    event(&mut host, |v| {
+        v["messages"].as_array().is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|message| message["text"] == "队友仍在线")
+        })
+    })
+    .await;
+    let (mut newcomer, snapshot) = room.login('c', "新队友").await;
+    assert_eq!(snapshot["voiceUnavailable"], message);
+    send_op(&mut newcomer, json!({"type":"retryVoice", "requestId":1})).await;
+    let reply = read(&mut newcomer).await;
+    assert_eq!(reply["type"], "result");
+    assert_eq!(reply["error"], message);
+
+    room.stop.send_replace(true);
+    event(&mut host, |v| v["type"] == "offline").await;
+    event(&mut guest, |v| v["type"] == "offline").await;
+    sf.abort();
 }

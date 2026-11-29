@@ -33,7 +33,7 @@ const copyInput = ref<HTMLInputElement>()
 const showHistory = ref(false)
 let shareRequest = 0
 const { preferences, snapshot, session, ready, busy, error, offline, active, voice, level, speakers, voiceLabel, inVoice, previewError,
-  connect, joinStatus, cancelJoin, leave, retryVoice, retryingVoice, history, historyLoading, historyError, refreshHistory
+  connect, joinStatus, confirmHostSession, cancelJoin, leave, canRetryVoice, retryVoice, retryingVoice, history, historyLoading, historyError, refreshHistory
 } = useLobby(link => queueInvite(link), room => preserve(room))
 const installBlocked = computed(() => busy.value || active.value)
 const updater = useUpdater(preferences, ready, installBlocked, () => session.value?.id ?? null)
@@ -46,7 +46,12 @@ const dismissedUpdate = ref('')
 const firstRun = computed(() => !!preferences.value && !preferences.value.nickname.trim())
 const editingProfile = computed(() => firstRun.value || panel.value === 'profile')
 const myName = computed(() => preferences.value?.nickname || '本地玩家')
-const banner = computed(() => (!panel.value && error.value) || offline.value || preferences.value?.shortcutError || '')
+const dismissedShortcutError = ref<string | null>()
+watch(() => preferences.value?.shortcutError, () => { dismissedShortcutError.value = undefined })
+const banner = computed(() => {
+  const shortcutError = preferences.value?.shortcutError
+  return (!panel.value && error.value) || offline.value || (shortcutError !== dismissedShortcutError.value && shortcutError) || ''
+})
 const visibleHistory = computed(() => showHistory.value ? history.value : history.value.slice(0, 2))
 const blocked = computed(() => busy.value || updater.installing || !ready.value || firstRun.value)
 const { draft, outbox, recovery, lastChatReceipt, preserve, sendChat, restoreAttempt, removeAttempt, removeRecovery } =
@@ -64,8 +69,11 @@ const inviteAction = computed(() => session.value?.isHost ? { icon: UserRoundPlu
     : { icon: Power, title: '开启房间' })
 const homeStatus = computed(() => session.value?.isHost ? '等待好友加入'
   : ready.value && !firstRun.value && !busy.value ? '房间未开启' : '')
-const canRetryVoice = computed(() => ['device-error', 'error', 'failed', 'disconnected'].includes(voice.value.state))
 const canDismissJoin = computed(() => panel.value === 'join' && joinStatus.value === 'waiting')
+const hostRoomToClose = computed(() => {
+  const current = session.value
+  if (current?.isHost && (active.value || confirmHostSession.value === current.id)) return current.id
+})
 const joinFeedback = computed(() => joinStatus.value === 'cancelling' ? '正在取消加入…'
   : joinStatus.value === 'finishing' ? '正在完成房间切换，请稍候。' : '')
 
@@ -97,6 +105,7 @@ function openPanel(next: Panel) {
 function clearPanel() {
   shareRequest++
   inviteError.value = ''
+  confirmHostSession.value = undefined
   panel.value = ''
   error.value = ''
 }
@@ -113,6 +122,7 @@ async function closePanel() {
 }
 function askJoin(link = '') {
   if (blocked.value) return
+  confirmHostSession.value = undefined
   invite.value = link
   openPanel('join')
 }
@@ -130,10 +140,11 @@ async function savePeer(id: string, settings: PeerSettings) {
   try { await audioControls.savePeer(id, settings) }
   catch (reason) { error.value = String(reason) }
 }
-async function enter() {
+async function enter(userSubmitted = false) {
   const link = invite.value.trim()
   if (blocked.value || !link) return
-  if (await connect(link) && panel.value === 'join') panel.value = ''
+  const confirmedHostSessionId = userSubmitted ? hostRoomToClose.value : undefined
+  if (await connect(link, confirmedHostSessionId) && panel.value === 'join') panel.value = ''
 }
 async function joinRecent(link: string) {
   if (blocked.value) return
@@ -200,7 +211,7 @@ async function copyInvite() {
 function dismissBanner() {
   if (error.value && !panel.value) error.value = ''
   else if (offline.value) offline.value = ''
-  else if (preferences.value) preferences.value.shortcutError = null
+  else dismissedShortcutError.value = preferences.value?.shortcutError
 }
 watch(() => session.value?.id, () => {
   shareLink.value = ''
@@ -335,14 +346,15 @@ watch(offline, message => {
         </div>
         <footer v-if="details?.transport !== 'local'" class="dialog-actions"><button class="button" :disabled="!details && !detailsError" @click="detailsRefresh++">刷新</button></footer>
       </div>
-      <form v-else-if="panel === 'join'" class="join-form" @submit.prevent="enter">
-        <p v-if="active" class="dialog-desc">{{ session?.isHost ? '加入成功后会关闭你的房间，当前成员会断开连接。' : '加入成功后会退出当前房间。' }}</p>
+      <form v-else-if="panel === 'join'" class="join-form" @submit.prevent="enter(true)">
+        <p v-if="hostRoomToClose" class="dialog-desc">加入成功后会关闭你的房间，当前成员会断开连接。</p>
+        <p v-else-if="active" class="dialog-desc">加入成功后会退出当前房间。</p>
         <label class="field">好友的邀请链接<input v-model.trim="invite" required autofocus spellcheck="false" placeholder="粘贴友声邀请链接" :disabled="busy" /></label>
         <p v-if="error" class="form-error" role="alert">{{ error }}</p>
         <p v-if="joinFeedback" class="dialog-desc" role="status">{{ joinFeedback }}</p>
         <footer class="dialog-actions">
           <button class="button" type="button" :disabled="busy && !canDismissJoin" @click="closePanel">取消</button>
-          <button class="button tinted" :disabled="blocked || !invite.trim()">{{ busy ? '正在加入…' : '加入房间' }}</button>
+          <button class="button tinted" :disabled="blocked || !invite.trim()">{{ busy ? '正在加入…' : hostRoomToClose ? '关闭并加入' : '加入房间' }}</button>
         </footer>
       </form>
       <div v-else-if="panel === 'invite'">

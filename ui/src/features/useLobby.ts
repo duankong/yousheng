@@ -45,11 +45,19 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
   const busy = ref(false)
   const offline = ref('')
   const error = ref('')
-  const speakers = ref<string[]>([])
+  const lastSpeakers = ref<string[]>([])
+  const speakers = computed(() => snapshot.value?.voiceUnavailable ? [] : lastSpeakers.value)
   const level = ref(0)
-  const voice = ref<VoiceStatus>({ state: 'disconnected' })
+  const localVoice = ref<VoiceStatus>({ state: 'disconnected' })
+  const voice = computed<VoiceStatus>(() => {
+    const message = snapshot.value?.voiceUnavailable
+    return message ? { state: 'failed', message } : localVoice.value
+  })
+  const canRetryVoice = computed(() => !snapshot.value?.voiceUnavailable &&
+    ['device-error', 'error', 'failed', 'disconnected'].includes(voice.value.state))
   const previewError = ref('')
   const joinStatus = ref<'waiting' | 'cancelling' | 'finishing'>()
+  const confirmHostSession = ref<string>()
   const voiceRetry = shallowRef<{ sessionId: string }>()
   const retryingVoice = computed(() => !!voiceRetry.value && voiceRetry.value.sessionId === session.value?.id)
   const inVoice = computed(() => ['connected', 'online', 'ready'].includes(voice.value.state))
@@ -86,10 +94,11 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
 
   function clearSession() {
     voiceRetry.value = undefined
+    confirmHostSession.value = undefined
     current.value = undefined
-    speakers.value = []
+    lastSpeakers.value = []
     level.value = 0
-    voice.value = { state: 'disconnected' }
+    localVoice.value = { state: 'disconnected' }
   }
 
   function restoreHost() {
@@ -138,15 +147,15 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
       await Promise.all([
         subscribe<LobbyEvent>('lobby-event', eventReceived),
         subscribe<VoiceStatus>('voice-status', status => {
-          voice.value = status
+          localVoice.value = status
           if (['device-error', 'error', 'failed', 'disconnected', 'idle'].includes(status.state)) {
-            speakers.value = []
+            lastSpeakers.value = []
             level.value = 0
           }
         }),
         subscribe<string>('voice-preview-error', message => { previewError.value = message }),
         subscribe<{ level: number }>('voice-level', e => { level.value = e.level }),
-        subscribe<string[]>('speakers', ids => { speakers.value = ids }),
+        subscribe<string[]>('speakers', ids => { lastSpeakers.value = ids }),
         subscribe<string>('invite-open', link => { if (ready.value) openInvite(link); else pendingInvite = link }),
       ])
       preferences.value = await invoke<Preferences>('get_preferences')
@@ -160,15 +169,16 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
   })
   onBeforeUnmount(() => { disposed = true; removers.forEach(off => off()) })
 
-  async function openSession(invite?: string, keepNotice = false) {
+  async function openSession(invite?: string, keepNotice = false, confirmedHostSessionId?: string) {
     if (!preferences.value?.nickname.trim()) throw new Error('请先设置昵称')
+    confirmHostSession.value = undefined
     const attempt: RoomOpening = { id: crypto.randomUUID() }
     pending = attempt
     if (invite) joinStatus.value = 'waiting'
     try {
       const args = { sessionId: attempt.id }
       const result = await invoke<Session & { snapshot: Snapshot; historyError?: string }>(
-        invite ? 'join_lobby' : 'host_lobby', invite ? { ...args, invite } : args,
+        invite ? 'join_lobby' : 'host_lobby', invite ? { ...args, invite, confirmedHostSessionId } : args,
       )
       if (attempt.cancellation && await attempt.cancellation) return false
       if (attempt.offline) {
@@ -187,6 +197,14 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
       return true
     } catch (reason) {
       if (attempt.cancellation && await attempt.cancellation) return false
+      if (invite && typeof reason === 'object' && reason && 'confirmationRequired' in reason) {
+        const room = session.value
+        if (room?.isHost && reason.confirmationRequired === room.id) {
+          confirmHostSession.value = room.id
+          return false
+        }
+        throw new Error('房间已切换，请重新确认')
+      }
       throw reason
     } finally {
       pending = undefined
@@ -207,13 +225,13 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
     }
   }
 
-  function connect(invite?: string) {
+  function connect(invite?: string, confirmedHostSessionId?: string) {
     if (busy.value) return Promise.resolve(false)
     if (!invite) return run(() => {
       manuallyClosed = false
       return openSession()
     })
-    const task = run(() => openSession(invite))
+    const task = run(() => openSession(invite, false, confirmedHostSessionId))
     joining = task
     void task.then(() => { if (joining === task) joining = undefined })
     return task
@@ -266,7 +284,7 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
 
   async function retryVoice() {
     const room = session.value
-    if (!room || !active.value || busy.value || retryingVoice.value) return
+    if (!room || !active.value || !canRetryVoice.value || busy.value || retryingVoice.value) return
     const request = { sessionId: room.id }
     voiceRetry.value = request
     const currentRequest = () => !disposed && voiceRetry.value === request && session.value?.id === request.sessionId
@@ -281,5 +299,5 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
   }
 
   return { preferences, session, snapshot, ready, busy, offline, error, speakers, level, voice, previewError,
-    active, inVoice, voiceLabel, connect, joinStatus, cancelJoin, leave, retryVoice, retryingVoice, history, historyLoading, historyError, refreshHistory }
+    active, inVoice, voiceLabel, connect, joinStatus, confirmHostSession, cancelJoin, leave, canRetryVoice, retryVoice, retryingVoice, history, historyLoading, historyError, refreshHistory }
 }

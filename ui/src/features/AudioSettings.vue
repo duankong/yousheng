@@ -10,9 +10,7 @@ const draft = computed(() => props.controls.effective)
 const shortcutEdit = ref<string | null>(null)
 const devices = ref<Devices>({ inputs: [], outputs: [] })
 const error = ref('')
-const monitoring = ref(false)
-const monitorError = ref('')
-const monitorProblem = computed(() => props.visible && (props.previewError || monitorError.value))
+const monitorProblem = computed(() => props.visible && (props.previewError || props.controls.monitorError))
 const modeKeys = Object.keys(modes) as (keyof typeof modes)[]
 const meter = computed(() => Math.max(0, Math.min(100, props.level)))
 const meterStatus = computed(() => {
@@ -22,33 +20,22 @@ const meterStatus = computed(() => {
   if (audio.inputDevice !== current.inputDevice || audio.inputGain !== current.inputGain ||
       audio.mode !== current.mode || audio.threshold !== current.threshold) return '正在应用输入设置'
   if (monitorProblem.value) return '麦克风不可用'
-  if (!monitoring.value) return '正在打开麦克风'
+  if (!props.controls.monitoring) return '正在打开麦克风'
   if (audio.mode === 'activation') return meter.value >= audio.threshold ? '达到阈值' : '低于阈值'
   if (props.connected && props.speaking) return '正在发言'
   return '试音中'
 })
 
-let monitorRequest = 0
-async function startMonitor() {
-  const request = ++monitorRequest
-  monitoring.value = false
-  monitorError.value = ''
-  try {
-    await invoke('monitor_microphone', { active: true })
-    if (request === monitorRequest) monitoring.value = true
-  } catch (reason) { if (request === monitorRequest) monitorError.value = String(reason) }
-}
 watch(() => props.controls.current?.inputDevice, () => {
-  if (props.visible && monitorError.value) void startMonitor()
+  if (props.visible && props.controls.monitorError) props.controls.monitorMicrophone(true)
 })
 watch(() => props.visible, (visible, _, onCleanup) => {
   if (!visible) { void flush(); return }
   let current = true
-  void startMonitor()
+  props.controls.monitorMicrophone(true)
   onCleanup(() => {
     current = false
-    ++monitorRequest
-    void invoke('monitor_microphone', { active: false }).catch(() => {})
+    props.controls.monitorMicrophone(false)
   })
   void invoke<Devices>('list_devices')
     .then(value => { if (current) devices.value = value })
@@ -90,6 +77,7 @@ onBeforeUnmount(() => { void flush() })
         <label v-if="draft.mode === 'ptt'" class="field">全局发言快捷键
           <input :value="shortcutEdit ?? draft.shortcut" placeholder="例如 F8" maxlength="60" @input="shortcutEdit = ($event.target as HTMLInputElement).value" @change="finishShortcut" @keydown.enter.prevent="finishShortcut" />
         </label>
+        <p v-if="draft.mode === 'ptt' && controls.shortcutError" class="form-error" role="alert">{{ controls.shortcutError }}</p>
         <label v-if="draft.mode === 'activation'" class="range-label" for="audio-threshold"><span>激活阈值</span><output>{{ draft.threshold }}%</output>
           <input id="audio-threshold" :value="draft.threshold" type="range" min="0" max="100" @input="controls.change('threshold', ($event.target as HTMLInputElement).valueAsNumber, true)" @change="controls.flush()" />
         </label>

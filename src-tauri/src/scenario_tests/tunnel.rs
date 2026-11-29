@@ -28,10 +28,19 @@ pub(super) async fn with_requested_relay<F: Future<Output = Result<(), String>>>
     let mut config = ServerConfig::default();
     let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
     if limited_relay_requested() {
-        relay.limits.client_rx = Some(ClientRateLimit::new(
-            std::num::NonZeroU32::new(128_000).unwrap(),
-        ));
-        println!("relay incoming limit: 128000 bytes/s per endpoint");
+        let mut limit = ClientRateLimit::new(std::num::NonZeroU32::new(128_000).unwrap());
+        if let Ok(value) = std::env::var("DUIPIN_TEST_RELAY_BURST_BYTES") {
+            limit.max_burst_bytes = Some(
+                value
+                    .parse()
+                    .map_err(|_| "DUIPIN_TEST_RELAY_BURST_BYTES must be a positive integer")?,
+            );
+        }
+        println!(
+            "relay incoming limit: 128000 bytes/s per endpoint, burst bytes: {}",
+            limit.max_burst_bytes.map_or(12_800, u32::from),
+        );
+        relay.limits.client_rx = Some(limit);
     }
     config.relay = Some(relay);
     let server = Server::spawn(config).await.map_err(|e| e.to_string())?;

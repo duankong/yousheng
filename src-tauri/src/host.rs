@@ -9,12 +9,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{
-    net::TcpListener,
-    process::{Child, Command},
-    sync::watch,
-    task::JoinHandle,
-};
+use tokio::{net::TcpListener, process::Command, sync::watch, task::JoinHandle};
 
 pub(crate) struct HostIdentity {
     key: [u8; 32],
@@ -34,7 +29,7 @@ impl From<&Profile> for HostIdentity {
 }
 
 pub struct Host {
-    media: Child,
+    media: JoinHandle<()>,
     room: lobby::RoomControl,
     stop: watch::Sender<bool>,
     serve: JoinHandle<()>,
@@ -139,6 +134,19 @@ impl Host {
             },
             stopping.clone(),
         )?;
+        let media_room = room.clone();
+        let mut media_stop = stopping.clone();
+        let media = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = async { let _ = media_stop.wait_for(|stopped| *stopped).await; } => {
+                    let _ = media.kill().await;
+                }
+                _ = media.wait() => {
+                    media_room.mark_voice_unavailable(&media_stop).await;
+                }
+            }
+        });
         let serve = tokio::spawn(async move {
             let _ = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
@@ -162,10 +170,17 @@ impl Host {
         self.room.stop_if_empty(&self.stop).await
     }
 
-    pub async fn close(mut self) {
-        let _ = self.stop.send(true);
+    pub(crate) async fn commit_handoff<E>(
+        &self,
+        commit: impl FnOnce(bool) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.room.commit_stop(&self.stop, commit).await
+    }
+
+    pub async fn close(self) {
+        self.stop.send_replace(true);
         self.overlay.close().await;
         self.serve.abort();
-        let _ = self.media.kill().await;
+        let _ = self.media.await;
     }
 }

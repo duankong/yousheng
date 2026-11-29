@@ -11,10 +11,10 @@ const compiled = transpileModule(source, {
   compilerOptions: { module: ModuleKind.CommonJS, target: ScriptTarget.ES2022 },
 }).outputText
 
-function audioControls() {
+function audioControls(shortcutError) {
   const calls = []
   let timer
-  const preferences = vue.ref({ audio: {
+  const preferences = vue.ref({ shortcutError, audio: {
     inputGain: 100, outputGain: 100, outputMuted: false, outputDevice: '',
   } })
   const exports = {}
@@ -30,8 +30,67 @@ function audioControls() {
     if (name === '@tauri-apps/api/core') return ipc
     return require(name)
   }, exports, callback => { timer = callback; return 1 }, () => { timer = undefined })
-  return { controls: exports.useAudioControls(preferences), calls, tick: () => timer() }
+  return { controls: exports.useAudioControls(preferences), preferences, calls, tick: () => timer() }
 }
+
+test('ordinary audio saves preserve the shortcut error returned by the backend', async () => {
+  const { controls, preferences, calls } = audioControls('shortcut unavailable')
+  controls.change('inputGain', 115)
+  const saved = controls.flush()
+  await setImmediate()
+  calls[0].resolve('shortcut unavailable')
+  assert.equal(await saved, true)
+  assert.equal(controls.current.inputGain, 115)
+  assert.equal(preferences.value.shortcutError, 'shortcut unavailable')
+  assert.equal(controls.shortcutError, 'shortcut unavailable')
+
+  controls.change('shortcut', 'F9')
+  const replaced = controls.flush()
+  await setImmediate()
+  calls[1].resolve(null)
+  assert.equal(await replaced, true)
+  assert.equal(controls.shortcutError, '')
+})
+
+test('closing the settings orders microphone stop after a delayed start', async () => {
+  const { controls, calls } = audioControls()
+  controls.monitorMicrophone(true)
+  await setImmediate()
+  controls.monitorMicrophone(false)
+  await setImmediate()
+  assert.deepEqual(calls.map(({ command, args }) => [command, args]), [
+    ['monitor_microphone', { active: true }],
+  ])
+  calls[0].resolve()
+  await setImmediate()
+  assert.equal(controls.monitoring, false)
+  assert.deepEqual(calls[1].args, { active: false })
+  calls[1].resolve()
+  await setImmediate()
+  assert.equal(controls.monitoring, false)
+})
+
+test('reopening the settings waits for the prior stop and ignores that page’s failure', async () => {
+  const { controls, calls } = audioControls()
+  controls.monitorMicrophone(true)
+  await setImmediate()
+  calls[0].resolve()
+  await setImmediate()
+  assert.equal(controls.monitoring, true)
+  controls.monitorMicrophone(false)
+  await setImmediate()
+  controls.monitorMicrophone(true)
+  await setImmediate()
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[1].args, { active: false })
+  calls[1].reject(new Error('stale stop error'))
+  await setImmediate()
+  assert.equal(controls.monitorError, '')
+  assert.deepEqual(calls[2].args, { active: true })
+  calls[2].resolve()
+  await setImmediate()
+  assert.equal(controls.monitoring, true)
+})
 
 test('a successful final gain clears the failed intermediate gain and plays one preview', async () => {
   const { controls, calls, tick } = audioControls()

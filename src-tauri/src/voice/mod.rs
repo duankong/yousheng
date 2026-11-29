@@ -481,6 +481,7 @@ struct AudioControls {
     app: AppHandle,
     preview: Arc<Mutex<Preview>>,
     speaker_stream: Arc<Mutex<Option<cpal::Stream>>>,
+    speaker_handoff: Arc<AsyncMutex<()>>,
     settings: watch::Sender<AudioSettings>,
     capture_control: Arc<CaptureControl>,
     mix: Arc<Mutex<Mixer>>,
@@ -513,7 +514,6 @@ impl AudioControls {
     }
 
     fn take_preview_for_call(&self) -> Option<AudioIo> {
-        stop_speaker_preview(&self.speaker_stream);
         self.preview.lock().unwrap().input.take()
     }
 
@@ -647,6 +647,8 @@ impl DeviceRecovery {
             || self.audio.settings.borrow().clone(),
             |request| request.requested.clone(),
         );
+        // Device recovery can be awaited while the session lock is held.
+        let _handoff = self.audio.speaker_handoff.lock().await;
         if !self.can_replace(request, &settings, stopped) {
             return Ok(false);
         }
@@ -655,6 +657,7 @@ impl DeviceRecovery {
         let call = self.call.clone();
         let changed = self.devices.changed.clone();
         let replacement = tokio::task::spawn_blocking(move || {
+            stop_speaker_preview(&audio.speaker_stream);
             audio.prepare_io(&prefs, Some(&call), Some(changed))
         })
         .await
@@ -782,6 +785,7 @@ impl VoiceEngine {
                 app,
                 preview: Default::default(),
                 speaker_stream: Default::default(),
+                speaker_handoff: Default::default(),
                 settings: watch::channel(AudioSettings::default()).0,
                 capture_control: Arc::new(CaptureControl::default()),
                 mix: Default::default(),
@@ -984,8 +988,16 @@ impl VoiceEngine {
         let _preview = self.speaker_preview.lock().await;
         let mut prepared = None;
         let finished = loop {
+            let _handoff = self.audio.speaker_handoff.lock().await;
             {
-                let slot = self.session.lock().await;
+                let slot = match self.session.try_lock() {
+                    Ok(slot) => slot,
+                    Err(_) => {
+                        drop(_handoff);
+                        drop(self.session.lock().await);
+                        continue;
+                    }
+                };
                 if self
                     .audio
                     .settings
@@ -1386,16 +1398,20 @@ mod tests {
     }
 }
 
-fn attach_remote_track(mix: &Arc<Mutex<Mixer>>, track: RemoteAudioTrack, player: String) {
-    let sid = track.sid();
-    let mut stream = NativeAudioStream::with_options(
+pub(crate) fn remote_pcm_stream(track: &RemoteAudioTrack) -> NativeAudioStream {
+    NativeAudioStream::with_options(
         track.rtc_track(),
         RATE as i32,
         1,
         NativeAudioStreamOptions {
             queue_size_frames: Some(SDK_PCM_QUEUE_FRAMES),
         },
-    );
+    )
+}
+
+fn attach_remote_track(mix: &Arc<Mutex<Mixer>>, track: RemoteAudioTrack, player: String) {
+    let sid = track.sid();
+    let mut stream = remote_pcm_stream(&track);
     let weak = Arc::downgrade(mix);
     let key = sid.clone();
     let capacity = mix.lock().unwrap().pcm_queue_capacity();

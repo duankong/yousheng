@@ -1,10 +1,16 @@
-use super::{attach_remote_track, audio::Playback, Mixer};
+use super::{attach_remote_track, audio::Playback, diagnostics::PlaybackTiming, Mixer};
 use livekit::prelude::RemoteAudioTrack;
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 pub(crate) struct ScenarioPlayback {
     mixer: Arc<Mutex<Mixer>>,
     playback: Playback,
+    timing: PlaybackTiming,
+    rate: u32,
+    previous_callback: Option<Instant>,
 }
 
 impl ScenarioPlayback {
@@ -16,13 +22,30 @@ impl ScenarioPlayback {
         Self {
             mixer,
             playback: Playback::new(rate),
+            timing: PlaybackTiming::default(),
+            rate,
+            previous_callback: None,
         }
     }
 
     pub(crate) fn render(&mut self, output: &mut [i16]) {
-        self.playback
+        let started = Instant::now();
+        let frames = output.len();
+        let interval = self
+            .previous_callback
+            .replace(started)
+            .map(|at| started - at);
+        let timing = self
+            .playback
             .render(output.iter_mut(), 1.0, &self.mixer, |frame, sample| {
                 *frame = (sample * 32768.0) as i16;
             });
+        self.timing
+            .record(interval, started.elapsed(), frames, self.rate, timing);
+    }
+
+    pub(crate) fn sample(&self) -> serde_json::Value {
+        let pcm = self.mixer.try_lock().ok().map(|mut mix| mix.sample_pcm());
+        serde_json::json!({ "pcm": pcm, "playback": self.timing.sample() })
     }
 }

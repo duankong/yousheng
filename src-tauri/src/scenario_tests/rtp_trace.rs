@@ -1,4 +1,5 @@
 use iroh::EndpointId;
+use livekit::webrtc::stats::InboundRtpStats;
 use std::{
     fs::File,
     io::{BufWriter, Write},
@@ -7,7 +8,7 @@ use std::{
     time::Instant,
 };
 
-const CAPACITY: usize = 40_000;
+const CAPACITY: usize = 80_000;
 static TRACE: OnceLock<Mutex<Trace>> = OnceLock::new();
 
 enum Event {
@@ -17,12 +18,27 @@ enum Event {
         sequence: u16,
         timestamp: u32,
         ssrc: u32,
+        payload_type: u8,
         bytes: usize,
     },
     Marker {
         sender: usize,
         receiver: Option<usize>,
         number: usize,
+    },
+    Phase {
+        player: usize,
+    },
+    Rtc {
+        sender: usize,
+        receiver: usize,
+        stats: Box<InboundRtpStats>,
+    },
+    Playout {
+        receiver: usize,
+        missed_periods: u64,
+        max_lateness_us: u64,
+        stats: Box<serde_json::Value>,
     },
 }
 
@@ -63,11 +79,52 @@ impl TraceFile {
                     sequence,
                     timestamp,
                     ssrc,
-                    ..
+                    payload_type,
+                    bytes,
                 } => {
                     writeln!(
                         file,
-                        "{stage},{us},{peer},{flow},{ssrc},{sequence},{timestamp}"
+                        "{stage},{us},{peer},{flow},{ssrc},{sequence},{timestamp},{payload_type},{bytes}"
+                    )
+                }
+                Event::Phase { player } => writeln!(file, "{stage},{us},{}", player + 1),
+                Event::Rtc {
+                    sender,
+                    receiver,
+                    stats,
+                } => {
+                    let inbound = &stats.inbound;
+                    writeln!(
+                        file,
+                        "{stage},{us},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                        sender + 1,
+                        receiver + 1,
+                        stats.stream.ssrc,
+                        stats.received.packets_received,
+                        stats.received.packets_lost,
+                        stats.received.jitter,
+                        inbound.jitter_buffer_emitted_count,
+                        inbound.jitter_buffer_delay,
+                        inbound.jitter_buffer_target_delay,
+                        inbound.jitter_buffer_minimum_delay,
+                        inbound.concealed_samples,
+                        inbound.silent_concealed_samples,
+                        inbound.inserted_samples_for_deceleration,
+                        inbound.removed_samples_for_acceleration,
+                    )
+                }
+                Event::Playout {
+                    receiver,
+                    missed_periods,
+                    max_lateness_us,
+                    stats,
+                } => {
+                    // The JSON object is the final quoted CSV field.
+                    let stats = stats.to_string().replace('"', "\"\"");
+                    writeln!(
+                        file,
+                        "{stage},{us},{},{missed_periods},{max_lateness_us},\"{stats}\"",
+                        receiver + 1,
                     )
                 }
                 Event::Marker {
@@ -150,7 +207,47 @@ pub(crate) fn packet(stage: &'static str, peer: EndpointId, flow: u16, data: &[u
             sequence: u16::from_be_bytes(data[2..4].try_into().unwrap()),
             timestamp: u32::from_be_bytes(data[4..8].try_into().unwrap()),
             ssrc: u32::from_be_bytes(data[8..12].try_into().unwrap()),
+            payload_type: data[1] & 0x7f,
             bytes: data.len(),
+        },
+    );
+}
+
+pub(super) fn timeline_requested() -> bool {
+    std::env::var_os("DUIPIN_TEST_RTP_TRACE").is_some()
+}
+
+pub(super) fn phase(stage: &'static str, player: usize) {
+    record(Instant::now(), stage, Event::Phase { player });
+}
+
+pub(super) fn rtc(sender: usize, receiver: usize, stats: InboundRtpStats) {
+    record(
+        Instant::now(),
+        "rtc",
+        Event::Rtc {
+            sender,
+            receiver,
+            stats: Box::new(stats),
+        },
+    );
+}
+
+pub(super) fn playout(
+    receiver: usize,
+    at: Instant,
+    missed_periods: u64,
+    max_lateness_us: u64,
+    stats: serde_json::Value,
+) {
+    record(
+        at,
+        "playout",
+        Event::Playout {
+            receiver,
+            missed_periods,
+            max_lateness_us,
+            stats: Box::new(stats),
         },
     );
 }
