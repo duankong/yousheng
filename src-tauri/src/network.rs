@@ -30,6 +30,8 @@ const PREFIX: &str = "duipin://join/";
 const MAX_PACKET: usize = 65509;
 const MAX_FLOWS: usize = 64;
 const FLOW_IDLE: Duration = Duration::from_secs(90);
+const HOST_RECEIVE_RETRY_MIN: Duration = Duration::from_millis(20);
+const HOST_RECEIVE_RETRY_MAX: Duration = Duration::from_secs(1);
 const MAX_QUEUED_MEDIA_STREAMS: usize = 8;
 const MEDIA_STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const TRANSPORT_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -54,13 +56,20 @@ pub(crate) enum TransportEvent {
         quic_datagram_frames_sent: u64,
         quic_datagram_frames_received: u64,
         quic_datagram_send_buffer_free_bytes: usize,
+        quic_datagram_send_buffer_empty_free_bytes: usize,
+        quic_datagram_send_buffer_queued_payload_bytes: usize,
         forwarded_udp_quic_datagram_admitted_packets: u64,
         forwarded_udp_quic_datagram_admitted_bytes: u64,
         forwarded_udp_stream_queue_admitted_packets: u64,
         forwarded_udp_stream_queue_admitted_bytes: u64,
         forwarded_udp_receive_admitted_packets: u64,
         forwarded_udp_receive_admitted_bytes: u64,
+        host_udp_receive_errors: u64,
+        host_udp_receive_recoveries: u64,
         media_stream_fallbacks: u64,
+        media_stream_fallback_oversized_packets: u64,
+        media_stream_fallback_datagram_unavailable_packets: u64,
+        media_stream_fallback_datagram_rejected_packets: u64,
         media_stream_queue_drops: u64,
         media_stream_queue_expirations: u64,
         media_stream_open_timeouts: u64,
@@ -110,6 +119,11 @@ struct MediaCounters {
     udp_datagram: UdpPayloadCounters,
     udp_stream_queue: UdpPayloadCounters,
     udp_receive: UdpPayloadCounters,
+    host_receive_errors: AtomicU64,
+    host_receive_recoveries: AtomicU64,
+    oversized: AtomicU64,
+    datagram_unavailable: AtomicU64,
+    datagram_rejected: AtomicU64,
     queue_drops: AtomicU64,
     queue_expirations: AtomicU64,
     open_timeouts: AtomicU64,
@@ -140,8 +154,12 @@ fn observe_transport(
     role: Role,
     diagnostics: Diagnostics,
     media: Arc<MediaCounters>,
+    sample_interval: Duration,
 ) {
     let link_id = diagnostics.next_id();
+    // Capture the free space before any bridge packets are sent. Noq subtracts
+    // a fixed entry overhead and the current payload bytes, clamped at zero.
+    let empty_datagram_space = conn.datagram_send_buffer_space();
     let mut paths = conn.path_events();
     let conn = conn.clone();
     tokio::spawn(async move {
@@ -150,6 +168,7 @@ fn observe_transport(
                 .map(|(path, rtt)| (path, Some(rtt.as_secs_f64() * 1000.0)))
                 .unwrap_or(("unknown", None));
             let quic = conn.stats();
+            let free_datagram_space = conn.datagram_send_buffer_space();
             let (datagram_packets, datagram_bytes) = media.udp_datagram.sample();
             let (stream_queue_packets, stream_queue_bytes) = media.udp_stream_queue.sample();
             let (receive_packets, receive_bytes) = media.udp_receive.sample();
@@ -165,14 +184,26 @@ fn observe_transport(
                 quic_udp_payload_bytes_received: quic.udp_rx.bytes,
                 quic_datagram_frames_sent: quic.frame_tx.datagram,
                 quic_datagram_frames_received: quic.frame_rx.datagram,
-                quic_datagram_send_buffer_free_bytes: conn.datagram_send_buffer_space(),
+                quic_datagram_send_buffer_free_bytes: free_datagram_space,
+                quic_datagram_send_buffer_empty_free_bytes: empty_datagram_space,
+                quic_datagram_send_buffer_queued_payload_bytes: empty_datagram_space
+                    .saturating_sub(free_datagram_space),
                 forwarded_udp_quic_datagram_admitted_packets: datagram_packets,
                 forwarded_udp_quic_datagram_admitted_bytes: datagram_bytes,
                 forwarded_udp_stream_queue_admitted_packets: stream_queue_packets,
                 forwarded_udp_stream_queue_admitted_bytes: stream_queue_bytes,
                 forwarded_udp_receive_admitted_packets: receive_packets,
                 forwarded_udp_receive_admitted_bytes: receive_bytes,
+                host_udp_receive_errors: media.host_receive_errors.load(Ordering::Relaxed),
+                host_udp_receive_recoveries: media.host_receive_recoveries.load(Ordering::Relaxed),
                 media_stream_fallbacks: stream_queue_packets,
+                media_stream_fallback_oversized_packets: media.oversized.load(Ordering::Relaxed),
+                media_stream_fallback_datagram_unavailable_packets: media
+                    .datagram_unavailable
+                    .load(Ordering::Relaxed),
+                media_stream_fallback_datagram_rejected_packets: media
+                    .datagram_rejected
+                    .load(Ordering::Relaxed),
                 media_stream_queue_drops: media.queue_drops.load(Ordering::Relaxed),
                 media_stream_queue_expirations: media.queue_expirations.load(Ordering::Relaxed),
                 media_stream_open_timeouts: media.open_timeouts.load(Ordering::Relaxed),
@@ -182,10 +213,8 @@ fn observe_transport(
             }));
         };
         sample(TransportSamplePhase::Initial);
-        let mut interval = tokio::time::interval_at(
-            Instant::now() + TRANSPORT_SAMPLE_INTERVAL,
-            TRANSPORT_SAMPLE_INTERVAL,
-        );
+        let mut interval =
+            tokio::time::interval_at(Instant::now() + sample_interval, sample_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let closed = conn.closed();
         tokio::pin!(closed);
@@ -228,10 +257,71 @@ fn force_relay() -> bool {
 }
 
 #[cfg(test)]
-tokio::task_local! {pub(crate) static TEST_RELAY: iroh::RelayMap;}
+tokio::task_local! {
+    pub(crate) static TEST_RELAY: iroh::RelayMap;
+    pub(crate) static TEST_DATAGRAM_SEND_BUFFER_BYTES: usize;
+    pub(crate) static TEST_TRANSPORT_SAMPLE_INTERVAL: Duration;
+    pub(crate) static TEST_HOST_RECEIVE_FAULT: Option<Arc<TestHostReceiveFault>>;
+}
+
+#[cfg(test)]
+type HostReceiveAck = oneshot::Sender<(Instant, u16)>;
+#[cfg(test)]
+pub(crate) type HostReceiveInjection = mpsc::Sender<HostReceiveAck>;
+#[cfg(test)]
+type HostReceiveFault = mpsc::Receiver<HostReceiveAck>;
+
+#[cfg(test)]
+pub(crate) struct TestHostReceiveFault {
+    flow: Option<u16>,
+    receiver: std::sync::Mutex<Option<HostReceiveFault>>,
+}
+
+#[cfg(test)]
+impl TestHostReceiveFault {
+    fn channel(flow: Option<u16>, capacity: usize) -> (Arc<Self>, HostReceiveInjection) {
+        let (inject, receiver) = mpsc::channel(capacity);
+        (
+            Arc::new(Self {
+                flow,
+                receiver: std::sync::Mutex::new(Some(receiver)),
+            }),
+            inject,
+        )
+    }
+
+    pub(crate) fn for_srtp() -> (Arc<Self>, HostReceiveInjection) {
+        Self::channel(None, 1)
+    }
+}
+
+fn transport_sample_interval() -> Duration {
+    #[cfg(test)]
+    if let Ok(interval) = TEST_TRANSPORT_SAMPLE_INTERVAL.try_with(|interval| *interval) {
+        return interval;
+    }
+    TRANSPORT_SAMPLE_INTERVAL
+}
 
 fn endpoint_builder() -> Builder {
     let builder = Endpoint::builder(presets::N0);
+    #[cfg(test)]
+    let builder = match TEST_DATAGRAM_SEND_BUFFER_BYTES.try_with(|bytes| *bytes) {
+        Ok(bytes) => {
+            // Stay above Noq's 1452-byte default MTU ceiling, so this test
+            // setting changes queue capacity without forcing stream fallback.
+            assert!(
+                bytes >= 2048,
+                "test DATAGRAM buffer must be at least 2048 bytes"
+            );
+            builder.transport_config(
+                iroh::endpoint::QuicTransportConfig::builder()
+                    .datagram_send_buffer_size(bytes)
+                    .build(),
+            )
+        }
+        Err(_) => builder,
+    };
     #[cfg(test)]
     let builder = match TEST_RELAY.try_with(Clone::clone) {
         Ok(map) => {
@@ -283,6 +373,81 @@ struct HostFlow {
     socket: Arc<UdpSocket>,
     receiver: JoinHandle<()>,
 }
+
+impl HostFlow {
+    fn start(socket: UdpSocket, outgoing: Arc<OutgoingPackets>, id: u16) -> Self {
+        let socket = Arc::new(socket);
+        let receiving = socket.clone();
+        #[cfg(test)]
+        let peer = outgoing.conn.remote_id();
+        #[cfg(test)]
+        let fault = TEST_HOST_RECEIVE_FAULT
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
+        #[cfg(test)]
+        let (mut receive_fault, mut select_srtp_flow) = match fault {
+            Some(fault) if fault.flow == Some(id) => (fault.receiver.lock().unwrap().take(), None),
+            Some(fault) if fault.flow.is_none() => (None, Some(fault)),
+            _ => (None, None),
+        };
+        let receiver = tokio::spawn(async move {
+            let pump = async {
+                let mut buf = vec![0; MAX_PACKET];
+                let mut retry_delay = HOST_RECEIVE_RETRY_MIN;
+                loop {
+                    #[cfg(not(test))]
+                    let received = receiving.recv(&mut buf).await;
+                    #[cfg(test)]
+                    let received =
+                        tests::recv_host_udp(&receiving, &mut buf, &mut receive_fault).await;
+                    let n = match received {
+                        Ok(n) => n,
+                        Err(_) => {
+                            // Keep the port for the existing ICE candidate, even when only
+                            // the SFU is sending. Pace retries for an unhealthy socket.
+                            outgoing
+                                .counters
+                                .host_receive_errors
+                                .fetch_add(1, Ordering::Relaxed);
+                            tokio::time::sleep(retry_delay).await;
+                            retry_delay = (retry_delay * 2).min(HOST_RECEIVE_RETRY_MAX);
+                            continue;
+                        }
+                    };
+                    if retry_delay > HOST_RECEIVE_RETRY_MIN {
+                        outgoing
+                            .counters
+                            .host_receive_recoveries
+                            .fetch_add(1, Ordering::Relaxed);
+                        retry_delay = HOST_RECEIVE_RETRY_MIN;
+                    }
+                    #[cfg(test)]
+                    if select_srtp_flow.is_some()
+                        && n >= 12
+                        && buf[0] >> 6 == 2
+                        && !(192..=223).contains(&buf[1])
+                    {
+                        // Select one flow that actually carries LiveKit SRTP.
+                        let fault = select_srtp_flow.take().unwrap();
+                        receive_fault = fault.receiver.lock().unwrap().take();
+                    }
+                    #[cfg(test)]
+                    crate::scenario_tests::rtp_trace::packet("sfu-out", peer, id, &buf[..n]);
+                    if outgoing.send(id, &buf[..n]).is_err() {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = outgoing.conn.closed() => {}
+                _ = pump => {}
+            }
+        });
+        Self { socket, receiver }
+    }
+}
+
 impl Drop for HostFlow {
     fn drop(&mut self) {
         self.receiver.abort();
@@ -341,19 +506,27 @@ impl HostEndpoint {
             .bind()
             .await
             .map_err(err)?;
+        let sample_interval = transport_sample_interval();
+        #[cfg(test)]
+        let receive_fault = TEST_HOST_RECEIVE_FAULT
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
         let endpoint = ep.clone();
         let accept = tokio::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
                 let key = key.clone();
                 let diagnostics = diagnostics.clone();
+                #[cfg(test)]
+                let receive_fault = receive_fault.clone();
                 tokio::spawn(async move {
                     let Ok(Ok(conn)) = timeout(Duration::from_secs(12), incoming).await else {
                         return;
                     };
-                    if run_host(&conn, &key, gateway, media, diagnostics)
-                        .await
-                        .is_err()
-                    {
+                    let run = run_host(&conn, &key, gateway, media, diagnostics, sample_interval);
+                    #[cfg(test)]
+                    let run = TEST_HOST_RECEIVE_FAULT.scope(receive_fault, run);
+                    if run.await.is_err() {
                         conn.close(1u8.into(), b"end")
                     }
                 });
@@ -428,6 +601,7 @@ async fn run_host(
     gateway: u16,
     media: SocketAddrV4,
     diagnostics: Diagnostics,
+    sample_interval: Duration,
 ) -> Result<()> {
     #[cfg(test)]
     let peer = conn.remote_id();
@@ -444,7 +618,13 @@ async fn run_host(
     .await
     .map_err(err)??;
     let media_counters = Arc::new(MediaCounters::default());
-    observe_transport(conn, Role::Host, diagnostics, media_counters.clone());
+    observe_transport(
+        conn,
+        Role::Host,
+        diagnostics,
+        media_counters.clone(),
+        sample_interval,
+    );
     let bridge = conn.clone();
     let streams = tokio::spawn(async move {
         while let Ok((tx, rx)) = bridge.accept_bi().await {
@@ -478,34 +658,9 @@ async fn run_host(
                 if socket.connect(media).await.is_err() {
                     continue;
                 }
-                let socket = Arc::new(socket);
-                let receiving = socket.clone();
-                let outgoing = outgoing.clone();
-                let receiver = tokio::spawn(async move {
-                    let mut buf = vec![0; MAX_PACKET];
-                    loop {
-                        tokio::select! {
-                            _=outgoing.conn.closed()=>break,
-                            received=receiving.recv(&mut buf)=>{
-                                let n = match received {
-                                    Ok(n) => n,
-                                    Err(e) if udp_peer_unavailable(&e) => continue,
-                                    Err(_) => break,
-                                };
-                                #[cfg(test)]
-                                crate::scenario_tests::rtp_trace::packet("sfu-out", peer, id, &buf[..n]);
-                                if outgoing.send(id,&buf[..n]).is_err(){break}
-                            }
-                        }
-                    }
-                });
-                flows.insert(
-                    id,
-                    HostFlow {
-                        socket: socket.clone(),
-                        receiver,
-                    },
-                );
+                let flow = HostFlow::start(socket, outgoing.clone(), id);
+                let socket = flow.socket.clone();
+                flows.insert(id, flow);
                 socket
             };
             #[cfg(test)]
@@ -562,20 +717,21 @@ impl OutgoingPackets {
     fn send(&self, id: u16, payload: &[u8]) -> Result<()> {
         let id = id.to_be_bytes();
         let frame = || Bytes::from([id.as_slice(), payload].concat());
-        if self
-            .conn
-            .max_datagram_size()
-            .is_some_and(|size| id.len() + payload.len() <= size)
-        {
-            match self.conn.send_datagram(frame()) {
-                Ok(()) => {
-                    self.counters.udp_datagram.record(payload.len());
-                    return Ok(());
+        let fallback_reason = match self.conn.max_datagram_size() {
+            Some(size) if id.len() + payload.len() <= size => {
+                match self.conn.send_datagram(frame()) {
+                    Ok(()) => {
+                        self.counters.udp_datagram.record(payload.len());
+                        return Ok(());
+                    }
+                    Err(SendDatagramError::ConnectionLost(error)) => return Err(err(error)),
+                    Err(_) => &self.counters.datagram_rejected,
                 }
-                Err(SendDatagramError::ConnectionLost(error)) => return Err(err(error)),
-                Err(_) => {}
             }
-        }
+            Some(_) => &self.counters.oversized,
+            None => &self.counters.datagram_unavailable,
+        };
+        fallback_reason.fetch_add(1, Ordering::Relaxed);
         if let Ok(slot) = self.large.try_reserve() {
             self.counters.udp_stream_queue.record(payload.len());
             slot.send((Instant::now() + MEDIA_STREAM_SEND_TIMEOUT, frame()));
@@ -735,6 +891,7 @@ impl GuestEndpoint {
             Role::Guest,
             diagnostics.handle(),
             media_counters.clone(),
+            transport_sample_interval(),
         );
         let stream_conn = conn.clone();
         let streams = tokio::spawn(async move {
@@ -831,6 +988,26 @@ mod tests {
     use super::*;
     use iroh::endpoint::QuicTransportConfig;
 
+    pub(super) async fn recv_host_udp(
+        socket: &UdpSocket,
+        buffer: &mut [u8],
+        fault: &mut Option<HostReceiveFault>,
+    ) -> std::io::Result<usize> {
+        if let Some(inject) = fault {
+            tokio::select! {
+                result = socket.recv(buffer) => return result,
+                result = inject.recv() => {
+                    if let Some(ack) = result {
+                        let _ = ack.send((Instant::now(), socket.local_addr()?.port()));
+                        return Err(std::io::ErrorKind::Other.into());
+                    }
+                    *fault = None;
+                }
+            }
+        }
+        socket.recv(buffer).await
+    }
+
     fn local_endpoint() -> Builder {
         Endpoint::builder(presets::N0)
             .relay_mode(iroh::RelayMode::Disabled)
@@ -858,6 +1035,170 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_receive_failure_recovers_on_same_port_without_interrupting_the_tunnel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let host = local_endpoint().bind().await.unwrap();
+        let guest = local_endpoint().bind().await.unwrap();
+        let (guest_conn, host_conn) = connect_local(&host, &guest).await;
+        let media = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V4(media_addr) = media.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let gateway = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let gateway_port = gateway.local_addr().unwrap().port();
+        let (fault, inject) = TestHostReceiveFault::channel(Some(0x1234), 2);
+        let host_task = tokio::spawn(TEST_HOST_RECEIVE_FAULT.scope(Some(fault), async move {
+            run_host(
+                &host_conn,
+                &"a".repeat(64),
+                gateway_port,
+                media_addr,
+                Diagnostics::default(),
+                TRANSPORT_SAMPLE_INTERVAL,
+            )
+            .await
+        }));
+
+        timeout(Duration::from_secs(5), async {
+            let (mut auth, mut ack) = guest_conn.open_bi().await.unwrap();
+            auth.write_all(&[b'a'; 64]).await.unwrap();
+            auth.finish().unwrap();
+            assert_eq!(ack.read_to_end(2).await.unwrap(), b"OK");
+
+            let (mut chat_tx, mut chat_rx) = guest_conn.open_bi().await.unwrap();
+            chat_tx.write_all(b"one").await.unwrap();
+            let (mut chat, _) = gateway.accept().await.unwrap();
+            let mut message = [0; 3];
+            chat.read_exact(&mut message).await.unwrap();
+            assert_eq!(&message, b"one");
+            chat.write_all(b"ACK").await.unwrap();
+            chat_rx.read_exact(&mut message).await.unwrap();
+            assert_eq!(&message, b"ACK");
+
+            let mut buffer = [0; 16];
+            guest_conn
+                .send_datagram(Bytes::from_static(b"\x12\x34first"))
+                .unwrap();
+            let (size, first_addr) = media.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..size], b"first");
+            media.send_to(b"first reply", first_addr).await.unwrap();
+            assert_eq!(
+                guest_conn.read_datagram().await.unwrap(),
+                Bytes::from_static(b"\x12\x34first reply")
+            );
+            guest_conn
+                .send_datagram(Bytes::from_static(b"\x56\x78second"))
+                .unwrap();
+            let (size, second_addr) = media.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..size], b"second");
+            assert_ne!(first_addr, second_addr);
+
+            let (observe_first, first_failure) = oneshot::channel();
+            let (observe_second, second_failure) = oneshot::channel();
+            inject.try_send(observe_first).unwrap();
+            inject.try_send(observe_second).unwrap();
+            let (first_failure, port) = first_failure.await.unwrap();
+            assert_eq!(port, first_addr.port());
+
+            chat_tx.write_all(b"two").await.unwrap();
+            chat.read_exact(&mut message).await.unwrap();
+            assert_eq!(&message, b"two");
+            chat.write_all(b"ACK").await.unwrap();
+            chat_rx.read_exact(&mut message).await.unwrap();
+            assert_eq!(&message, b"ACK");
+            media.send_to(b"second reply", second_addr).await.unwrap();
+            assert_eq!(
+                guest_conn.read_datagram().await.unwrap(),
+                Bytes::from_static(b"\x56\x78second reply")
+            );
+
+            let (second_failure, port) = second_failure.await.unwrap();
+            assert_eq!(port, first_addr.port());
+            assert!(second_failure - first_failure >= Duration::from_millis(15));
+
+            // No guest traffic on this flow has prompted a restart.
+            media.send_to(b"first resumed", first_addr).await.unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(2), guest_conn.read_datagram())
+                    .await
+                    .expect("host media receive did not recover on its original UDP port")
+                    .unwrap(),
+                Bytes::from_static(b"\x12\x34first resumed")
+            );
+            guest_conn
+                .send_datagram(Bytes::from_static(b"\x12\x34still first"))
+                .unwrap();
+            let (size, address) = media.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..size], b"still first");
+            assert_eq!(address, first_addr);
+        })
+        .await
+        .expect("authenticated tunnel did not finish all round trips");
+        guest_conn.close(0u8.into(), b"done");
+        timeout(Duration::from_secs(2), host_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn smaller_datagram_buffer_sheds_older_media_without_using_streams() {
+        let host = TEST_DATAGRAM_SEND_BUFFER_BYTES
+            .scope(4096, async {
+                endpoint_builder()
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .clear_address_lookup()
+                    .alpns(vec![ALPN.to_vec()])
+                    .bind()
+                    .await
+            })
+            .await
+            .unwrap();
+        let guest = local_endpoint().bind().await.unwrap();
+        let (guest_conn, host_conn) = connect_local(&host, &guest).await;
+        let counters = Arc::new(MediaCounters::default());
+        let outgoing = OutgoingPackets::new(&host_conn, counters.clone());
+
+        let empty_space = host_conn.datagram_send_buffer_space();
+        assert!((2048..=4096).contains(&empty_space));
+        // No awaits in this current-thread test until all frames have been submitted.
+        for sequence in 0..12 {
+            outgoing.send(0x1234, &[sequence; 512]).unwrap();
+        }
+        let queued = empty_space.saturating_sub(host_conn.datagram_send_buffer_space());
+        assert!((512..12 * 514).contains(&queued));
+        assert_eq!(counters.udp_datagram.sample(), (12, 12 * 512));
+        assert_eq!(counters.udp_stream_queue.sample(), (0, 0));
+        assert_eq!(counters.datagram_rejected.load(Ordering::Relaxed), 0);
+
+        let frame = timeout(Duration::from_secs(2), guest_conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&frame[..2], b"\x12\x34");
+        assert!(frame[2] > 0, "the oldest queued frame was retained");
+
+        let oversized = vec![7; 16_000];
+        outgoing.send(0x1234, &oversized).unwrap();
+        let frame = timeout(Duration::from_secs(2), async {
+            guest_conn
+                .accept_uni()
+                .await
+                .unwrap()
+                .read_to_end(MAX_PACKET + 2)
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(&frame[..2], b"\x12\x34");
+        assert_eq!(&frame[2..], &oversized);
+        guest_conn.close(0u8.into(), b"done");
+    }
+
+    #[tokio::test]
     async fn media_stream_counters_distinguish_fallbacks_and_full_queue_drops() {
         let host = local_endpoint().bind().await.unwrap();
         let guest = local_endpoint().bind().await.unwrap();
@@ -879,6 +1220,12 @@ mod tests {
             ),
         );
         assert_eq!(counters.queue_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            counters.oversized.load(Ordering::Relaxed),
+            MAX_QUEUED_MEDIA_STREAMS as u64 + 1,
+        );
+        assert_eq!(counters.datagram_unavailable.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.datagram_rejected.load(Ordering::Relaxed), 0);
         assert_eq!(
             timeout(Duration::from_secs(2), guest_conn.read_datagram())
                 .await
@@ -956,7 +1303,15 @@ mod tests {
         let diagnostics = Diagnostics::default();
         let host_diagnostics = diagnostics.clone();
         let host_task = tokio::spawn(async move {
-            run_host(&host_conn, &key, 0, media_addr, host_diagnostics).await
+            run_host(
+                &host_conn,
+                &key,
+                0,
+                media_addr,
+                host_diagnostics,
+                TRANSPORT_SAMPLE_INTERVAL,
+            )
+            .await
         });
         let (mut auth, mut ack) = guest_conn.open_bi().await.unwrap();
         auth.write_all(&[b'a'; 64]).await.unwrap();
@@ -1044,6 +1399,14 @@ mod tests {
             large.len()
         );
         assert_eq!(sample["media_stream_fallbacks"], 1);
+        assert_eq!(sample["media_stream_fallback_oversized_packets"], 1);
+        assert_eq!(
+            sample["media_stream_fallback_datagram_unavailable_packets"],
+            0
+        );
+        assert_eq!(sample["media_stream_fallback_datagram_rejected_packets"], 0);
+        assert_eq!(sample["host_udp_receive_errors"], 0);
+        assert_eq!(sample["host_udp_receive_recoveries"], 0);
         assert_eq!(sample["forwarded_udp_receive_admitted_packets"], 1);
         assert_eq!(
             sample["forwarded_udp_receive_admitted_bytes"],
@@ -1056,6 +1419,11 @@ mod tests {
         assert!(sample["quic_datagram_frames_sent"].as_u64().unwrap() >= 1);
         assert!(sample["quic_datagram_frames_received"].as_u64().unwrap() >= 1);
         assert!(sample["quic_datagram_send_buffer_free_bytes"].is_u64());
+        assert_eq!(
+            sample["quic_datagram_send_buffer_empty_free_bytes"],
+            sample["quic_datagram_send_buffer_free_bytes"]
+        );
+        assert_eq!(sample["quic_datagram_send_buffer_queued_payload_bytes"], 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

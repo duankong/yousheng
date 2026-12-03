@@ -30,6 +30,7 @@ pub(crate) enum VoiceEvent {
         elapsed_ms: u64,
         rtc: Option<RtcAudioStats>,
         pcm: Option<PcmStats>,
+        capture: Option<CaptureStats>,
         playback: Option<PlaybackStats>,
     },
 }
@@ -63,7 +64,12 @@ struct InboundAudioStats {
     packets_lost_total: i64,
     jitter_ms: Option<f64>,
     jitter_buffer_residence_ms: Option<f64>,
+    jitter_buffer_target_ms: Option<f64>,
+    jitter_buffer_minimum_ms: Option<f64>,
     concealed_samples_total: u64,
+    silent_concealed_samples_total: u64,
+    inserted_samples_for_deceleration_total: u64,
+    removed_samples_for_acceleration_total: u64,
     concealment_events_total: u64,
 }
 
@@ -71,6 +77,7 @@ struct InboundAudioStats {
 pub(crate) struct PcmStats {
     pub(super) peak_track_queue_samples: usize,
     pub(super) trimmed_samples_total: u64,
+    pub(super) expired_samples_total: u64,
     pub(super) unfilled_track_samples_total: u64,
     pub(super) enqueue_to_mix: Option<PcmResidenceStats>,
 }
@@ -182,6 +189,82 @@ impl TimingHistogram {
             rank -= observed;
         }
         Some(max)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct CaptureStats {
+    submitted_frames: u64,
+    input_callback_to_worker: DurationStats,
+    first_sample_to_sdk: DurationStats,
+    sdk_submission: DurationStats,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct DurationStats {
+    p95_us: u64,
+    p99_us: u64,
+    max_us: u64,
+}
+
+#[derive(Default)]
+struct DurationWindow {
+    histogram: TimingHistogram,
+    max_us: u64,
+}
+
+impl DurationWindow {
+    fn record(&mut self, duration: Duration) {
+        let micros = duration.as_micros() as u64;
+        self.max_us = self.max_us.max(micros);
+        self.histogram.record(micros);
+    }
+
+    fn stats(&self, count: u64) -> DurationStats {
+        DurationStats {
+            p95_us: self.histogram.percentile(count, 95, self.max_us).unwrap(),
+            p99_us: self.histogram.percentile(count, 99, self.max_us).unwrap(),
+            max_us: self.max_us,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CaptureWindow {
+    submitted_frames: u64,
+    input_callback_to_worker: DurationWindow,
+    first_sample_to_sdk: DurationWindow,
+    sdk_submission: DurationWindow,
+}
+
+#[derive(Default)]
+pub(super) struct CaptureTiming(Mutex<CaptureWindow>);
+
+impl CaptureTiming {
+    pub(super) fn record(
+        &self,
+        input_callback_to_worker: Duration,
+        first_sample_to_sdk: Duration,
+        sdk_submission: Duration,
+    ) {
+        let mut window = self.0.lock().unwrap();
+        window.submitted_frames += 1;
+        window
+            .input_callback_to_worker
+            .record(input_callback_to_worker);
+        window.first_sample_to_sdk.record(first_sample_to_sdk);
+        window.sdk_submission.record(sdk_submission);
+    }
+
+    fn sample(&self) -> Option<CaptureStats> {
+        let window = std::mem::take(&mut *self.0.lock().unwrap());
+        let submitted_frames = window.submitted_frames;
+        (submitted_frames != 0).then(|| CaptureStats {
+            submitted_frames,
+            input_callback_to_worker: window.input_callback_to_worker.stats(submitted_frames),
+            first_sample_to_sdk: window.first_sample_to_sdk.stats(submitted_frames),
+            sdk_submission: window.sdk_submission.stats(submitted_frames),
+        })
     }
 }
 
@@ -320,6 +403,7 @@ impl CallDiagnostics {
         self,
         room: Arc<Room>,
         mix: Arc<Mutex<Mixer>>,
+        capture: Arc<CaptureTiming>,
         playback: Arc<PlaybackTiming>,
     ) {
         let mut interval = tokio::time::interval(SAMPLE_INTERVAL);
@@ -353,6 +437,7 @@ impl CallDiagnostics {
                 break;
             }
             let rtc = rtc.filter(|_| state.connection_epoch == epoch);
+            let capture = capture.sample();
             let playback = playback.sample();
             if rtc.is_none() {
                 tracker.streams.clear();
@@ -362,6 +447,7 @@ impl CallDiagnostics {
                 elapsed_ms: self.elapsed_ms(),
                 rtc,
                 pcm,
+                capture,
                 playback,
             }));
         }
@@ -379,7 +465,12 @@ struct StreamSnapshot {
     packets_received: u64,
     emitted: u64,
     delay: f64,
+    target_delay: f64,
+    minimum_delay: f64,
     concealed_samples: u64,
+    silent_concealed_samples: u64,
+    inserted_samples: u64,
+    removed_samples: u64,
     concealment_events: u64,
 }
 
@@ -390,7 +481,12 @@ impl StreamSnapshot {
             packets_received: stats.received.packets_received,
             emitted: stats.inbound.jitter_buffer_emitted_count,
             delay: stats.inbound.jitter_buffer_delay,
+            target_delay: stats.inbound.jitter_buffer_target_delay,
+            minimum_delay: stats.inbound.jitter_buffer_minimum_delay,
             concealed_samples: stats.inbound.concealed_samples,
+            silent_concealed_samples: stats.inbound.silent_concealed_samples,
+            inserted_samples: stats.inbound.inserted_samples_for_deceleration,
+            removed_samples: stats.inbound.removed_samples_for_acceleration,
             concealment_events: stats.inbound.concealment_events,
         }
     }
@@ -399,7 +495,12 @@ impl StreamSnapshot {
         self.packets_received >= previous.packets_received
             && self.emitted >= previous.emitted
             && self.delay >= previous.delay
+            && self.target_delay >= previous.target_delay
+            && self.minimum_delay >= previous.minimum_delay
             && self.concealed_samples >= previous.concealed_samples
+            && self.silent_concealed_samples >= previous.silent_concealed_samples
+            && self.inserted_samples >= previous.inserted_samples
+            && self.removed_samples >= previous.removed_samples
             && self.concealment_events >= previous.concealment_events
     }
 }
@@ -420,24 +521,31 @@ impl RtcStatsTracker {
                 let prior = previous
                     .remove(&key)
                     .filter(|prior| current.continues(prior));
-                let residence_ms = if let Some(prior) = prior {
+                if let Some(prior) = &prior {
                     current.stream_id = prior.stream_id;
-                    let emitted = current.emitted - prior.emitted;
-                    (emitted > 0)
-                        .then(|| (current.delay - prior.delay) / emitted as f64)
-                        .and_then(seconds_to_ms)
                 } else {
                     self.next_id += 1;
                     current.stream_id = self.next_id;
-                    None
+                }
+                let average_ms = |delay: fn(&StreamSnapshot) -> f64| {
+                    let prior = prior.as_ref()?;
+                    let emitted = current.emitted - prior.emitted;
+                    (emitted > 0)
+                        .then(|| (delay(&current) - delay(prior)) / emitted as f64)
+                        .and_then(seconds_to_ms)
                 };
                 let report = InboundAudioStats {
                     stream_id: current.stream_id,
                     packets_received_total: current.packets_received,
                     packets_lost_total: stats.received.packets_lost,
                     jitter_ms: seconds_to_ms(stats.received.jitter),
-                    jitter_buffer_residence_ms: residence_ms,
+                    jitter_buffer_residence_ms: average_ms(|stream| stream.delay),
+                    jitter_buffer_target_ms: average_ms(|stream| stream.target_delay),
+                    jitter_buffer_minimum_ms: average_ms(|stream| stream.minimum_delay),
                     concealed_samples_total: current.concealed_samples,
+                    silent_concealed_samples_total: current.silent_concealed_samples,
+                    inserted_samples_for_deceleration_total: current.inserted_samples,
+                    removed_samples_for_acceleration_total: current.removed_samples,
                     concealment_events_total: current.concealment_events,
                 };
                 self.streams.insert(key, current);
@@ -533,6 +641,30 @@ mod tests {
         assert_eq!(timing.percentile(100, 100, 900_000), Some(900_000));
     }
 
+    #[test]
+    fn capture_intervals_sample_successful_sdk_submissions_and_reset() {
+        let capture = CaptureTiming::default();
+        assert!(capture.sample().is_none());
+        for _ in 0..99 {
+            capture.record(
+                Duration::from_micros(100),
+                Duration::from_millis(20),
+                Duration::from_micros(30),
+            );
+        }
+        capture.record(
+            Duration::from_millis(10),
+            Duration::from_millis(30),
+            Duration::from_millis(2),
+        );
+        let stats = capture.sample().unwrap();
+        assert_eq!(stats.submitted_frames, 100);
+        assert_eq!(stats.input_callback_to_worker.p99_us, 127);
+        assert_eq!(stats.first_sample_to_sdk.max_us, 30_000);
+        assert_eq!(stats.sdk_submission.max_us, 2_000);
+        assert!(capture.sample().is_none());
+    }
+
     fn inbound(ssrc: u32, packets: u64, emitted: u64, delay: f64) -> RtcStats {
         serde_json::from_value(serde_json::json!({
             "type": "inbound-rtp",
@@ -546,7 +678,12 @@ mod tests {
             "jitter": 0.005,
             "jitterBufferEmittedCount": emitted,
             "jitterBufferDelay": delay,
+            "jitterBufferTargetDelay": emitted as f64 * 0.05,
+            "jitterBufferMinimumDelay": emitted as f64 * 0.02,
             "concealedSamples": 24,
+            "silentConcealedSamples": 8,
+            "insertedSamplesForDeceleration": 60,
+            "removedSamplesForAcceleration": 20,
             "concealmentEvents": 1,
         }))
         .unwrap()
@@ -570,7 +707,12 @@ mod tests {
                 "packets_lost_total": -1,
                 "jitter_ms": 5.0,
                 "jitter_buffer_residence_ms": 30.0,
+                "jitter_buffer_target_ms": 50.0,
+                "jitter_buffer_minimum_ms": 20.0,
                 "concealed_samples_total": 24,
+                "silent_concealed_samples_total": 8,
+                "inserted_samples_for_deceleration_total": 60,
+                "removed_samples_for_acceleration_total": 20,
                 "concealment_events_total": 1,
             })
         );

@@ -1,4 +1,5 @@
 pub(crate) mod rtp_trace;
+mod subscriptions;
 mod tunnel;
 
 use crate::{
@@ -254,12 +255,15 @@ const MARKER_SLOT_MS: u64 = 160;
 const MARKER_LENGTH_MS: u64 = 80;
 const PLAYERS: usize = 4;
 const TIMELINE_INTERVAL: Duration = Duration::from_millis(500);
+const INJECTED_PAUSE: Duration = Duration::from_millis(60);
 type MarkerTimes = [OnceLock<Instant>; MARKER_COUNT];
 
 #[derive(Default)]
 struct AudioProbe {
     start: OnceLock<Instant>,
     long_run: bool,
+    pause_playout: bool,
+    pause_sender: bool,
     sent: [MarkerTimes; PLAYERS],
     stop: AtomicBool,
     input_frames: [AtomicU64; PLAYERS],
@@ -352,6 +356,13 @@ async fn feed_probe(
     let period = Duration::from_millis(10);
     let marker_slot_ms = probe.marker_slot_ms();
     let observation = Duration::from_millis(probe.observation_ms());
+    let pause_offset = Duration::from_millis(if probe.long_run {
+        // Between the fourth and fifth long-run markers.
+        2300
+    } else {
+        probe.marker_window_ms() + 180
+    });
+    let mut pause_sender = probe.pause_sender && sender == 1;
     let mut next = Instant::now();
     let mut previous_frame = next;
     rtp_trace::phase("pcm-feeding", sender);
@@ -359,6 +370,22 @@ async fn feed_probe(
         thread::sleep(next.saturating_duration_since(Instant::now()));
         if probe.stop.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        if pause_sender
+            && probe
+                .start
+                .get()
+                .is_some_and(|start| next >= *start + pause_offset)
+        {
+            pause_sender = false;
+            let before = Instant::now();
+            thread::sleep(INJECTED_PAUSE);
+            let resumed = Instant::now();
+            println!(
+                "guest 1 injected sender pause: requested=60 ms actual={:.1} ms PCM injection gap={:.1} ms",
+                (resumed - before).as_secs_f64() * 1000.,
+                (resumed - previous_frame).as_secs_f64() * 1000.,
+            );
         }
         let now = Instant::now();
         let tick = next;
@@ -542,6 +569,16 @@ async fn measure_playout(
             .collect();
         let period = Duration::from_millis(10);
         let deadline = probe.deadline();
+        let mut pause_at = (probe.pause_playout && receiver == 1).then(|| {
+            // The long run has a wide gap between markers. The short run has
+            // a marker-free tail after the final slot.
+            let offset_ms = if probe.long_run {
+                8 * probe.marker_slot_ms() + probe.marker_slot_ms() / 2
+            } else {
+                probe.marker_window_ms() + 180
+            };
+            probe.schedule() + Duration::from_millis(offset_ms)
+        });
         // Match the device path: drain from the moment the sink attaches, including
         // warm-up. Waiting for the measurement window would create a PCM backlog.
         let mut next = Instant::now();
@@ -552,6 +589,15 @@ async fn measure_playout(
         let mut max_lateness_us = 0;
         while next < deadline {
             thread::sleep(next.saturating_duration_since(Instant::now()));
+            if pause_at.is_some_and(|at| next >= at) {
+                pause_at = None;
+                let before = Instant::now();
+                thread::sleep(INJECTED_PAUSE);
+                println!(
+                    "guest 1 injected playout pause: requested=60 ms actual={:.1} ms",
+                    before.elapsed().as_secs_f64() * 1000.
+                );
+            }
             let callback = Instant::now();
             if callback >= deadline || probe.stop.load(Ordering::Relaxed) {
                 break;
@@ -817,36 +863,105 @@ async fn two_clients() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "starts real packaged LiveKit, native WebRTC and iroh endpoints"]
 async fn four_players_exchange_pcm_and_chat_through_iroh() -> Result<()> {
-    tunnel::with_requested_relay(four_players()).await
+    let experiment = async {
+        let run = tunnel::with_requested_relay(four_players());
+        if let Ok(value) = std::env::var("DUIPIN_TEST_DATAGRAM_SEND_BUFFER_BYTES") {
+            let bytes = value
+                .parse::<usize>()
+                .ok()
+                .filter(|&bytes| bytes >= 2048)
+                .ok_or("DUIPIN_TEST_DATAGRAM_SEND_BUFFER_BYTES must be at least 2048")?;
+            println!("test DATAGRAM send buffer: {bytes} bytes");
+            crate::network::TEST_DATAGRAM_SEND_BUFFER_BYTES
+                .scope(bytes, run)
+                .await
+        } else {
+            run.await
+        }
+    };
+    if std::env::var_os("DUIPIN_TEST_TRANSPORT_DIAGNOSTICS_DIR").is_some() {
+        crate::network::TEST_TRANSPORT_SAMPLE_INTERVAL
+            .scope(Duration::from_millis(50), experiment)
+            .await
+    } else {
+        experiment.await
+    }
 }
 
 async fn four_players() -> Result<()> {
     let trace = rtp_trace::TraceFile::start(tunnel::limited_relay_requested())?;
+    let export_diagnostics = std::env::var_os("DUIPIN_TEST_TRANSPORT_DIAGNOSTICS_DIR");
+    let inject_host_receive =
+        std::env::var("DUIPIN_TEST_HOST_UDP_RECEIVE_FAULT").as_deref() == Ok("1");
     let storage = tempfile::tempdir().map_err(err)?;
     let host_profile = Profile::load(storage.path().join("host"))?;
+    let host_identity = HostIdentity::from(&host_profile);
     let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/livekit-server.exe");
-    let host = Host::start(
-        &HostIdentity::from(&host_profile),
+    let diagnostics = crate::diagnostics::Diagnostics::default();
+    let start_host = Host::start(
+        &host_identity,
         &binary,
         host_profile.settings.nickname.clone(),
-        crate::diagnostics::Diagnostics::default(),
-    )
-    .await?;
+        diagnostics.clone(),
+    );
+    let (host, injection) = if inject_host_receive {
+        let (fault, injection) = crate::network::TestHostReceiveFault::for_srtp();
+        (
+            crate::network::TEST_HOST_RECEIVE_FAULT
+                .scope(Some(fault), start_host)
+                .await?,
+            Some(injection),
+        )
+    } else {
+        (start_host.await?, None)
+    };
     let mut guests = Vec::new();
     let scenario = async {
         let invite = Ticket::parse(&host.overlay.share_invite(host_profile.invite_key).await?)?;
         for _ in 0..3 {
-            let diagnostics =
-                crate::diagnostics::Diagnostics::default().room(crate::diagnostics::Role::Guest);
-            guests.push(GuestEndpoint::start(&invite, &diagnostics).await?);
+            let diagnostics = if export_diagnostics.is_some() {
+                diagnostics.clone()
+            } else {
+                crate::diagnostics::Diagnostics::default()
+            };
+            let room = diagnostics.room(crate::diagnostics::Role::Guest);
+            guests.push(GuestEndpoint::start(&invite, &room).await?);
         }
-        exercise_four_players(&host, &guests, &invite.key, storage.path()).await
+        exercise_four_players(&host, &guests, &invite.key, storage.path(), injection).await
     };
     let result = timeout(Duration::from_secs(100), scenario)
         .await
         .map_err(|_| "four-player iroh scenario timed out".to_string());
     join_all(guests.into_iter().map(GuestEndpoint::close)).await;
     host.close().await;
+    if export_diagnostics.is_some() || inject_host_receive {
+        let directory = export_diagnostics
+            .as_deref()
+            .map_or(storage.path(), Path::new);
+        std::fs::create_dir_all(directory).map_err(err)?;
+        let report = diagnostics.export(directory).map_err(err)?;
+        if inject_host_receive && matches!(&result, Ok(Ok(()))) {
+            let report: Value =
+                serde_json::from_slice(&std::fs::read(report).map_err(err)?).map_err(err)?;
+            let sample = report["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|event| &event["data"])
+                .find(|sample| {
+                    sample["transport_event"] == "sample"
+                        && sample["phase"] == "periodic"
+                        && sample["role"] == "host"
+                        && sample["host_udp_receive_errors"] == 1
+                        && sample["host_udp_receive_recoveries"] == 1
+                })
+                .ok_or("no live host transport sample with one UDP receive error and recovery")?;
+            println!(
+                "host transport sample on link {}: 1 UDP receive error, 1 recovery",
+                sample["link_id"]
+            );
+        }
+    }
     trace.write()?;
     result?
 }
@@ -856,6 +971,7 @@ async fn exercise_four_players(
     guests: &[GuestEndpoint],
     key: &str,
     storage: &Path,
+    injection: Option<crate::network::HostReceiveInjection>,
 ) -> Result<()> {
     let (host_ws, snapshot) = login(host.gateway, key, &host.credential, None).await?;
     rtp_trace::phase("room-admitted", 0);
@@ -903,7 +1019,10 @@ async fn exercise_four_players(
         .map(|(index, (id, _))| (id.as_str(), format!("player {} in voice", index + 1)))
         .collect();
     let probe = Arc::new(AudioProbe {
-        long_run: std::env::var("DUIPIN_TEST_LONG_VOICE_PROBE").as_deref() == Ok("1"),
+        long_run: injection.is_some()
+            || std::env::var("DUIPIN_TEST_LONG_VOICE_PROBE").as_deref() == Ok("1"),
+        pause_playout: std::env::var("DUIPIN_TEST_PLAYOUT_PAUSE").as_deref() == Ok("1"),
+        pause_sender: std::env::var("DUIPIN_TEST_SENDER_PAUSE").as_deref() == Ok("1"),
         ..Default::default()
     });
     let mut feeds = JoinSet::new();
@@ -944,6 +1063,24 @@ async fn exercise_four_players(
                 "measuring four active PCM senders for {} ms (staggered RTC start: {stagger_rtc})",
                 probe.observation_ms()
             );
+            let injected_at = if let Some(sender) = injection {
+                // Start after the first markers have played on all paths.
+                let inject_at = probe.schedule() + Duration::from_millis(2_880);
+                tokio::time::sleep_until(inject_at).await;
+                let (ack, observed) = tokio::sync::oneshot::channel();
+                sender.send(ack).await.map_err(err)?;
+                let (at, port) = timeout_at(inject_at + Duration::from_millis(200), observed)
+                    .await
+                    .map_err(|_| "host UDP receive fault missed the marker gap")?
+                    .map_err(err)?;
+                println!(
+                    "injected host UDP receive error on live SFU flow at +{:.1} ms, local port {port}",
+                    (at - probe.schedule()).as_secs_f64() * 1000.
+                );
+                Some(at)
+            } else {
+                None
+            };
             let exchanges = lobbies
                 .iter_mut()
                 .zip(&messages)
@@ -955,13 +1092,30 @@ async fn exercise_four_players(
                 }
                 Ok(())
             };
-            tokio::try_join!(try_join_all(exchanges), contention)
+            tokio::try_join!(try_join_all(exchanges), contention)?;
+            Ok::<_, String>(injected_at)
         };
         let verification = async {
-            let (directions, _) = tokio::try_join!(try_join_all(listeners), chat)?;
+            let (directions, injected_at) = tokio::try_join!(try_join_all(listeners), chat)?;
             let (decoded, rendered): (Vec<_>, Vec<_>) = directions.into_iter().unzip();
             let decoded = decoded.into_iter().flatten().collect::<Vec<_>>();
             let rendered = rendered.into_iter().flatten().collect::<Vec<_>>();
+            if let Some(at) = injected_at {
+                for path in decoded.iter().chain(&rendered) {
+                    let heard_before = probe.sent[path.sender][0]
+                        .get()
+                        .zip(path.marks[0])
+                        .is_some_and(|(&sent, delay)| sent + delay < at);
+                    if !heard_before || path.marks[MARKER_COUNT - 1].is_none() {
+                        return Err(format!(
+                            "player {} -> {} did not play markers before and after the UDP receive fault",
+                            path.sender + 1,
+                            path.receiver + 1
+                        ));
+                    }
+                }
+                println!("verified pre-fault and post-fault markers and post-fault shared chat");
+            }
             for (sender, (gap, capture)) in probe
                 .max_input_gap_us
                 .iter()

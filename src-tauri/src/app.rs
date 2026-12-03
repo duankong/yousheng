@@ -1,5 +1,5 @@
 use crate::{
-    client::{emit_room, AcceptedRoom, Client, ClientCommands},
+    client::{emit_room, AcceptedRoom, Client, ClientCommands, RoomSocket},
     diagnostics::{Diagnostics, Role, RoomDiagnostics, RoomPhase},
     host::{Host, HostIdentity},
     network::{GuestEndpoint, Ticket},
@@ -284,24 +284,34 @@ async fn join_lobby(
         ))
         .await?;
     let hello = json!({"type":"hello","inviteKey":ticket.key,"identity":id,"nickname":name,"avatar":avatar,"playbackAddress":guest.media.to_string()});
-    let accepted = match opening
-        .prepare(diagnostics.measure(
-            RoomPhase::AcceptRoom,
-            AcceptedRoom::connect(guest.gateway, hello, &diagnostics),
-        ))
+    let (accepted, handoff) = match diagnostics
+        .measure(RoomPhase::AcceptRoom, async {
+            let socket = opening
+                .prepare(RoomSocket::open(guest.gateway, &diagnostics))
+                .await?;
+            // A successful Hello immediately joins the target, including on 0.2.6 hosts.
+            let handoff = state
+                .rooms
+                .authorize_host_handoff(&opening, confirmed_host_session_id.as_deref())
+                .await?;
+            let accepted = opening
+                .prepare(socket.admit(hello, &diagnostics))
+                .await?;
+            Ok::<_, JoinError>((accepted, handoff))
+        })
         .await
     {
         Ok(accepted) => accepted,
         Err(error) => {
             guest.close().await;
-            return Err(error.into());
+            return Err(error);
         }
     };
     let snapshot = accepted.snapshot().clone();
     let mut candidate = Some((guest, accepted));
     if let Err(error) = state
         .rooms
-        .replace(&opening, confirmed_host_session_id.as_deref(), || {
+        .replace(&opening, handoff, || {
             let (guest, accepted) = candidate.take().expect("prepared guest");
             diagnostics.mark(RoomPhase::Ready);
             Session {

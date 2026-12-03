@@ -58,6 +58,14 @@ impl TestRoom {
         connect_async(&self.url).await.unwrap().0
     }
 
+    async fn prepare_guest(
+        &self,
+        diagnostics: &crate::diagnostics::RoomDiagnostics,
+    ) -> crate::client::RoomSocket {
+        let port = url::Url::parse(&self.url).unwrap().port().unwrap();
+        crate::client::RoomSocket::open(port, diagnostics).await.unwrap()
+    }
+
     async fn login(&self, secret: char, name: &str) -> (TestSocket, Value) {
         let mut ws = self.connect().await;
         send_op(&mut ws, hello(secret, name)).await;
@@ -252,19 +260,19 @@ async fn handoff_checks_new_members_and_closes_admission_only_after_commit() {
         room.control
             .commit_stop(&room.stop, |occupied| {
                 assert!(occupied);
-                Err("needs confirmation")
+                Err("needs confirmation".to_owned())
             })
             .await,
-        Err("needs confirmation")
+        Err("needs confirmation".to_owned())
     );
     assert!(!*room.stop.borrow());
     let mut next = room.connect().await;
 
     assert_eq!(
         room.control
-            .commit_stop(&room.stop, |_| Err("cancelled"))
+            .commit_stop(&room.stop, |_| Err("cancelled".to_owned()))
             .await,
-        Err("cancelled")
+        Err("cancelled".to_owned())
     );
     assert!(!*room.stop.borrow());
 
@@ -272,7 +280,7 @@ async fn handoff_checks_new_members_and_closes_admission_only_after_commit() {
         .commit_stop(&room.stop, |occupied| {
             assert!(occupied);
             assert!(!*room.stop.borrow());
-            Ok::<_, ()>(())
+            Ok(())
         })
         .await
         .unwrap();
@@ -288,6 +296,164 @@ async fn handoff_checks_new_members_and_closes_admission_only_after_commit() {
     }
     event(&mut arriving, |v| v["type"] == "offline").await;
     event(&mut host, |v| v["type"] == "offline").await;
+}
+
+#[tokio::test]
+async fn target_socket_waits_to_publish_the_candidate_until_host_handoff_is_authorized() {
+    use crate::diagnostics::{Diagnostics, Role};
+
+    let source = TestRoom::start(config()).await;
+    let (mut source_host, _) = source.login('a', "本机房主").await;
+    let (_late_guest, _) = source.login('b', "刚加入的好友").await;
+    let target = TestRoom::start(config()).await;
+    let (mut target_host, _) = target.login('a', "目标房主").await;
+    let diagnostics = Diagnostics::default().room(Role::Guest);
+    let candidate = target.prepare_guest(&diagnostics).await;
+    let confirmation = source
+        .control
+        .reserve_handoff(&source.stop, |occupied| {
+            assert!(occupied);
+            Err("needs confirmation".to_owned())
+        })
+        .await;
+    assert!(matches!(confirmation, Err(error) if error == "needs confirmation"));
+    drop(candidate);
+    assert!(!*source.stop.borrow());
+    assert!(timeout(Duration::from_millis(75), target_host.next()).await.is_err());
+
+    let candidate = target.prepare_guest(&diagnostics).await;
+    let authorization = source
+        .control
+        .reserve_handoff(&source.stop, |occupied| {
+            assert!(occupied);
+            Ok::<_, String>(())
+        })
+        .await
+        .unwrap();
+    let accepted = candidate
+        .admit(hello('c', "已确认的访客"), &diagnostics)
+        .await
+        .unwrap();
+    assert_eq!(accepted.snapshot()["members"].as_array().unwrap().len(), 2);
+    assert_eq!(read(&mut target_host).await["type"], "snapshot");
+    assert!(read(&mut target_host).await["token"].is_string());
+    authorization.stop();
+    event(&mut source_host, |v| v["type"] == "offline").await;
+}
+
+#[tokio::test]
+async fn reserved_empty_host_rejects_new_admissions_and_reopens_on_target_failure() {
+    use crate::diagnostics::{Diagnostics, Role};
+
+    let source = TestRoom::start(config()).await;
+    let (mut host, initial) = source.login('a', "主机").await;
+    let target = TestRoom::start(config()).await;
+    let diagnostics = Diagnostics::default().room(Role::Guest);
+    let candidate = target.prepare_guest(&diagnostics).await;
+    let reservation = source
+        .control
+        .reserve_handoff(&source.stop, |occupied| {
+            assert!(!occupied);
+            Ok::<_, String>(())
+        })
+        .await
+        .unwrap();
+    let mut arriving = source.connect().await;
+    send_op(&mut arriving, hello('b', "正在加入")).await;
+    send_op(
+        &mut host,
+        json!({"type":"chat","roomId":initial["roomId"],"text":"仍在线","requestId":1}),
+    )
+    .await;
+    assert_eq!(
+        event(&mut host, |v| v["type"] == "result").await["error"],
+        Value::Null
+    );
+    let snapshot = event(&mut host, |v| v["messages"][0]["text"] == "仍在线").await;
+    assert_eq!(snapshot["members"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        read(&mut arriving).await,
+        json!({"type":"error","message":"房主正在切换房间，请稍后重试"})
+    );
+
+    let mut invalid = hello('a', "主机");
+    invalid["inviteKey"] = "invalid-invite-key".into();
+    assert_eq!(
+        candidate.admit(invalid, &diagnostics).await.err().as_deref(),
+        Some("邀请凭证无效")
+    );
+    drop(reservation);
+    assert!(!*source.stop.borrow());
+    let (mut arriving, admitted) = source.login('b', "重新加入").await;
+    assert_eq!(admitted["members"].as_array().unwrap().len(), 2);
+    assert!(!token(&mut arriving).await.is_empty());
+}
+
+#[tokio::test]
+async fn reciprocal_host_handoffs_fail_promptly_and_keep_both_rooms() {
+    use crate::diagnostics::{Diagnostics, Role};
+
+    let left = TestRoom::start(config()).await;
+    let right = TestRoom::start(config()).await;
+    let (mut left_host, left_initial) = left.login('a', "左房主").await;
+    let (mut right_host, right_initial) = right.login('a', "右房主").await;
+    let diagnostics = Diagnostics::default().room(Role::Guest);
+    let left_candidate = right.prepare_guest(&diagnostics).await;
+    let right_candidate = left.prepare_guest(&diagnostics).await;
+    let left_reservation = left
+        .control
+        .reserve_handoff(&left.stop, |occupied| {
+            assert!(!occupied);
+            Ok::<_, String>(())
+        })
+        .await
+        .unwrap();
+    let right_reservation = right
+        .control
+        .reserve_handoff(&right.stop, |occupied| {
+            assert!(!occupied);
+            Ok::<_, String>(())
+        })
+        .await
+        .unwrap();
+
+    let (entered_right, entered_left) = timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            left_candidate.admit(hello('b', "左房主"), &diagnostics),
+            right_candidate.admit(hello('b', "右房主"), &diagnostics),
+        )
+    })
+    .await
+    .expect("reciprocal handoffs should reply without waiting for the snapshot timeout");
+    for result in [entered_right, entered_left] {
+        assert_eq!(
+            result.err().as_deref(),
+            Some("房主正在切换房间，请稍后重试")
+        );
+    }
+    drop((left_reservation, right_reservation));
+
+    for (room, host, initial) in [
+        (&left, &mut left_host, &left_initial),
+        (&right, &mut right_host, &right_initial),
+    ] {
+        assert!(!*room.stop.borrow());
+        send_op(
+            host,
+            json!({"type":"chat","roomId":initial["roomId"],"text":"原房间仍在线","requestId":1}),
+        )
+        .await;
+        assert_eq!(
+            event(host, |v| v["type"] == "result").await["error"],
+            Value::Null
+        );
+        let snapshot = event(host, |v| v["type"] == "snapshot").await;
+        assert_eq!(snapshot["roomId"], initial["roomId"]);
+        assert_eq!(snapshot["members"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["members"][0]["id"], initial["selfId"]);
+        let (_guest, admitted) = room.login('c', "后来加入的朋友").await;
+        assert_eq!(admitted["members"].as_array().unwrap().len(), 2);
+    }
 }
 
 #[tokio::test]
@@ -385,6 +551,13 @@ async fn websocket_rejoin_keeps_chat_live_while_stale_voice_cleanup_finishes() {
     let (mut guest, rejoined) = room.login('b', "好友").await;
     assert_eq!(rejoined["selfId"], guest_snapshot["selfId"]);
     assert_eq!(rejoined["members"].as_array().unwrap().len(), 2);
+    let pending = rejoined["voicePending"]
+        .as_str()
+        .expect("rejoined guest should see that voice cleanup is pending");
+    assert!(!pending.is_empty());
+    send_op(&mut guest, json!({"type":"retryVoice","requestId":41})).await;
+    let retry = event(&mut guest, |v| v["type"] == "result").await;
+    assert_eq!(retry["error"], pending);
     send_op(
         &mut guest,
         json!({"type":"chat","roomId":room_id,"text":"语音恢复前也能聊天","requestId":42}),
@@ -397,6 +570,7 @@ async fn websocket_rejoin_keeps_chat_live_while_stale_voice_cleanup_finishes() {
     })
     .await;
     assert_eq!(chat["roomId"], *room_id);
+    event(&mut guest, |v| v["messages"][0]["text"] == "语音恢复前也能聊天").await;
     let mut removed = BTreeSet::new();
     for _ in 0..2 {
         let (removal, ack) = timeout(Duration::from_secs(2), kicks.recv())
@@ -415,7 +589,12 @@ async fn websocket_rejoin_keeps_chat_live_while_stale_voice_cleanup_finishes() {
         ])
     );
     let fresh_host = token(&mut host).await;
-    let fresh_guest = token(&mut guest).await;
+    let fresh = read(&mut guest).await;
+    assert_eq!(fresh["type"], "snapshot");
+    assert!(fresh.get("voicePending").is_none());
+    let guest_voice = read(&mut guest).await;
+    assert_eq!(guest_voice["type"], "voice");
+    let fresh_guest = guest_voice["token"].as_str().unwrap().to_owned();
     for (old, fresh) in [(old_host, fresh_host), (old_guest, fresh_guest)] {
         assert_eq!(validate(old).await.unwrap().status(), 403);
         assert_eq!(validate(fresh).await.unwrap().status(), 200);

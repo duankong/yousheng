@@ -46,14 +46,16 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
   const offline = ref('')
   const error = ref('')
   const lastSpeakers = ref<string[]>([])
-  const speakers = computed(() => snapshot.value?.voiceUnavailable ? [] : lastSpeakers.value)
+  const speakers = computed(() => snapshot.value?.voiceUnavailable || snapshot.value?.voicePending ? [] : lastSpeakers.value)
   const level = ref(0)
   const localVoice = ref<VoiceStatus>({ state: 'disconnected' })
   const voice = computed<VoiceStatus>(() => {
-    const message = snapshot.value?.voiceUnavailable
-    return message ? { state: 'failed', message } : localVoice.value
+    const room = snapshot.value
+    if (room?.voiceUnavailable) return { state: 'failed', message: room.voiceUnavailable }
+    if (room?.voicePending) return { state: 'reconnecting', message: room.voicePending }
+    return localVoice.value
   })
-  const canRetryVoice = computed(() => !snapshot.value?.voiceUnavailable &&
+  const canRetryVoice = computed(() => !snapshot.value?.voiceUnavailable && !snapshot.value?.voicePending &&
     ['device-error', 'error', 'failed', 'disconnected'].includes(voice.value.state))
   const previewError = ref('')
   const joinStatus = ref<'waiting' | 'cancelling' | 'finishing'>()

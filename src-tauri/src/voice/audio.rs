@@ -23,7 +23,7 @@ use livekit::webrtc::{
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{watch, Notify};
 
-use super::diagnostics::{MixerTiming, PlaybackTiming};
+use super::diagnostics::{CaptureTiming, MixerTiming, PlaybackTiming};
 use speaker_preview::SpeakerTone;
 
 pub(super) const RATE: u32 = 48_000;
@@ -139,8 +139,9 @@ struct CaptureBlock {
     samples: [i16; BLOCK],
     captured_at: Instant,
     ready_at: Instant,
+    callback_at: Instant,
     #[cfg(test)]
-    timing: (Instant, Instant),
+    last_sample_at: Instant,
 }
 
 struct CaptureQueue {
@@ -414,8 +415,9 @@ where
                                 callback_at,
                                 measured_timing.then_some(last_sample_at),
                             ),
+                            callback_at,
                             #[cfg(test)]
-                            timing: (callback_at, last_sample_at),
+                            last_sample_at,
                         });
                     },
                 );
@@ -602,6 +604,7 @@ struct SpeakerOutput {
 #[derive(Clone)]
 pub(super) struct CallAudio {
     pub(super) source: NativeAudioSource,
+    pub(super) capture_timing: Arc<CaptureTiming>,
     pub(super) playback_timing: Arc<PlaybackTiming>,
 }
 
@@ -633,7 +636,7 @@ pub(super) struct PreparedAudioIo {
     app: AppHandle,
     settings: watch::Receiver<AudioSettings>,
     control: Arc<CaptureControl>,
-    source: Option<NativeAudioSource>,
+    call: Option<CallAudio>,
     input: cpal::Stream,
     output: Option<SpeakerOutput>,
     capture: Arc<CaptureQueue>,
@@ -761,7 +764,7 @@ impl PreparedAudioIo {
             app: app.clone(),
             settings,
             control,
-            source: call.map(|call| call.source),
+            call,
             input,
             output,
             capture: input_queue,
@@ -806,7 +809,7 @@ impl PreparedAudioIo {
             app,
             settings,
             control,
-            source,
+            call,
             input,
             output,
             capture,
@@ -815,7 +818,7 @@ impl PreparedAudioIo {
         } = self;
         let fault = state.clone();
         let worker = Task(tokio::spawn(async move {
-            if let Err(error) = process(&app, settings, control, source, capture, reference).await {
+            if let Err(error) = process(&app, settings, control, call, capture, reference).await {
                 fault.fail(error);
             }
         }));
@@ -917,7 +920,7 @@ async fn process(
     app: &AppHandle,
     settings: watch::Receiver<AudioSettings>,
     control: Arc<CaptureControl>,
-    source: Option<NativeAudioSource>,
+    call: Option<CallAudio>,
     input: Arc<CaptureQueue>,
     reference: Arc<ArrayQueue<ReferenceBlock>>,
 ) -> Result<(), String> {
@@ -927,7 +930,8 @@ async fn process(
     let mut render_delay = 0_i128;
     loop {
         let mut block = input.recv().await;
-        let echo = source.is_some() && control.echo.load(Ordering::Relaxed);
+        let worker_at = Instant::now();
+        let echo = call.is_some() && control.echo.load(Ordering::Relaxed);
         let (noise, activation, input_gain, threshold) = {
             let prefs = settings.borrow();
             (
@@ -971,14 +975,14 @@ async fn process(
                 .map_err(|e| e.to_string())?;
         }
         let monitoring = control.monitor.load(Ordering::Relaxed);
-        let blocked = if source.is_some() {
+        let blocked = if call.is_some() {
             control.blocked_prefix(&block, Instant::now())
         } else {
             0
         };
         let meter_level =
             process_capture_samples(apm, &mut block.samples, blocked, input_gain, monitoring)?;
-        if let Some(source) = &source {
+        if let Some(call) = &call {
             let activation_threshold = (activation && blocked < BLOCK).then_some(threshold);
             let level = activation_threshold.map_or(0, |_| {
                 if blocked == 0 {
@@ -999,10 +1003,16 @@ async fn process(
                 num_channels: 1,
                 samples_per_channel: BLOCK as u32,
             };
-            source
+            let submitted_at = Instant::now();
+            call.source
                 .capture_frame(&frame)
                 .await
                 .map_err(|e| e.to_string())?;
+            call.capture_timing.record(
+                worker_at.saturating_duration_since(block.callback_at),
+                submitted_at.saturating_duration_since(block.captured_at),
+                submitted_at.elapsed(),
+            );
         }
         if let Some(peak) =
             meter.update(meter_level.filter(|_| control.monitor.load(Ordering::Relaxed)))
@@ -1160,15 +1170,15 @@ mod tests {
         let mut sample_gaps = Vec::new();
         let mut capture_ages = Vec::new();
         while let Ok(block) = tokio::time::timeout_at(deadline, queue.recv()).await {
-            let (callback_at, last_sample_at) = block.timing;
+            let callback_at = block.callback_at;
             capture_ages.push(
                 callback_at
-                    .saturating_duration_since(last_sample_at)
+                    .saturating_duration_since(block.last_sample_at)
                     .as_micros(),
             );
             gaps.push(
                 callback_at
-                    .saturating_duration_since(previous.timing.0)
+                    .saturating_duration_since(previous.callback_at)
                     .as_micros(),
             );
             sample_gaps.push(
@@ -1296,7 +1306,8 @@ mod tests {
                 samples: [123; BLOCK],
                 captured_at: now,
                 ready_at: now,
-                timing: (now, now),
+                callback_at: now,
+                last_sample_at: now,
             });
         })
         .join()
@@ -1317,7 +1328,8 @@ mod tests {
                 samples: [sample; BLOCK],
                 captured_at: now,
                 ready_at: now,
-                timing: (now, now),
+                callback_at: now,
+                last_sample_at: now,
             });
         }
         for sample in 1..=CAPTURE_QUEUE_BLOCKS as i16 {
@@ -1334,7 +1346,8 @@ mod tests {
             samples: [123; BLOCK],
             captured_at: now - Duration::from_millis(10),
             ready_at: now,
-            timing: (now, now),
+            callback_at: now,
+            last_sample_at: now,
         };
         assert_eq!(control.blocked_prefix(&block, now + CAPTURE_MAX_BACKLOG), 0);
         assert_eq!(
@@ -1362,7 +1375,8 @@ mod tests {
                 samples: [123; BLOCK],
                 captured_at: timing - Duration::from_millis(10),
                 ready_at: capture_ready_at(&mut baseline, callback, last_sample_at),
-                timing: (callback, timing),
+                callback_at: callback,
+                last_sample_at: timing,
             };
             assert_eq!(control.blocked_prefix(&block, callback), blocked);
         }
@@ -1376,10 +1390,8 @@ mod tests {
             samples: [123; BLOCK],
             captured_at: start,
             ready_at: start + Duration::from_millis(10),
-            timing: (
-                start + Duration::from_millis(10),
-                start + Duration::from_millis(10),
-            ),
+            callback_at: start + Duration::from_millis(10),
+            last_sample_at: start + Duration::from_millis(10),
         };
         let closed = start + Duration::from_millis(2);
         let opened = start + Duration::from_millis(5);

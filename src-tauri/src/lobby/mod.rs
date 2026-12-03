@@ -22,13 +22,15 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{watch, Mutex},
+    sync::{watch, Mutex, OwnedMutexGuard},
     time::{interval_at, timeout, Instant},
 };
 use uuid::Uuid;
 
 pub(crate) const ROOM_PROTOCOL: u64 = 2;
+const HANDOFF_IN_PROGRESS: &str = "房主正在切换房间，请稍后重试";
 const VOICE_SERVICE_FAILED: &str = "房主的语音服务已退出，请房主重新开启房间。文字聊天仍可使用。";
+const VOICE_CLEANUP_PENDING: &str = "正在清理上一条语音连接，完成后将自动恢复。文字聊天仍可使用。";
 
 pub struct Config {
     pub owner_identity: String,
@@ -70,6 +72,7 @@ struct Core {
     chat: Chat,
     members: BTreeMap<String, Member>,
     avatar_revision: u64,
+    handoff: Arc<Mutex<()>>,
     // A late SFU kick must finish before the same identity can start voice again.
     pending: BTreeSet<String>,
 }
@@ -86,23 +89,53 @@ fn player_id(secret: &str) -> Result<String, &'static str> {
 }
 
 #[derive(Clone)]
-pub(crate) struct RoomControl(Arc<Mutex<Core>>, watch::Sender<bool>);
+pub(crate) struct RoomControl {
+    core: Arc<Mutex<Core>>,
+    voice_failure: watch::Sender<bool>,
+}
+
+pub(crate) struct RoomHandoff {
+    stop: watch::Sender<bool>,
+    _reservation: OwnedMutexGuard<()>,
+}
+
+impl RoomHandoff {
+    pub(crate) fn stop(self) {
+        self.stop.send_replace(true);
+    }
+}
 
 impl RoomControl {
     #[cfg(test)]
     pub(crate) async fn hold_core_for_test(&self) -> impl Sized + '_ {
-        self.0.lock().await
+        self.core.lock().await
     }
 
-    pub(crate) async fn commit_stop<E>(
+    pub(crate) async fn reserve_handoff<E: From<String>>(
         &self,
         stop: &watch::Sender<bool>,
-        commit: impl FnOnce(bool) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let core = self.0.lock().await;
-        // Login and stopping share this lock so no guest can arrive after the check.
-        commit(core.members.keys().any(|id| id != &core.owner))?;
-        stop.send_replace(true);
+        authorize: impl FnOnce(bool) -> Result<(), E>,
+    ) -> Result<RoomHandoff, E> {
+        let core = self.core.lock().await;
+        // Reserve and check occupancy under the same lock as login.
+        let reservation = core.handoff.clone().try_lock_owned();
+        if *stop.borrow() {
+            return Err("房间已关闭".to_owned().into());
+        }
+        let reservation = reservation.map_err(|_| E::from(HANDOFF_IN_PROGRESS.to_owned()))?;
+        authorize(core.members.keys().any(|id| id != &core.owner))?;
+        Ok(RoomHandoff {
+            stop: stop.clone(),
+            _reservation: reservation,
+        })
+    }
+
+    pub(crate) async fn commit_stop(
+        &self,
+        stop: &watch::Sender<bool>,
+        commit: impl FnOnce(bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.reserve_handoff(stop, commit).await?.stop();
         Ok(())
     }
 
@@ -136,12 +169,16 @@ pub(crate) fn router_with_shutdown(
             chat: Chat::default(),
             members: BTreeMap::new(),
             avatar_revision: 0,
+            handoff: Arc::new(Mutex::new(())),
             pending: BTreeSet::new(),
         })),
         media,
         stop,
     };
-    let control = RoomControl(state.core.clone(), voice_failure);
+    let control = RoomControl {
+        core: state.core.clone(),
+        voice_failure,
+    };
     let router = Router::new()
         .route("/ws", get(upgrade))
         .route("/rtc", get(media::gateway))
@@ -152,8 +189,8 @@ pub(crate) fn router_with_shutdown(
 
 impl RoomControl {
     pub(crate) async fn mark_voice_unavailable(&self, stop: &watch::Receiver<bool>) {
-        let mut core = self.0.lock().await;
-        if *stop.borrow() || self.1.send_replace(true) {
+        let mut core = self.core.lock().await;
+        if *stop.borrow() || self.voice_failure.send_replace(true) {
             return;
         }
         core.pending.clear();
@@ -325,6 +362,9 @@ impl Core {
                 }
             }
             Op::RetryVoice => {
+                if self.voice_cleanup_pending(id) {
+                    return Err(VOICE_CLEANUP_PENDING);
+                }
                 let member = &self.members[id];
                 if member.membership.is_none() {
                     return Err("有队友加入后才能连接语音");
@@ -347,13 +387,19 @@ impl Core {
     fn active(&self, id: &str, session: Uuid) -> bool {
         self.members.get(id).is_some_and(|m| m.session == session)
     }
+
+    fn voice_has_peers(&self) -> bool {
+        self.members.len() >= 2 && self.members.contains_key(&self.owner)
+    }
+
+    fn voice_cleanup_pending(&self, id: &str) -> bool {
+        self.voice_has_peers() && self.pending.contains(id)
+    }
 }
 
 impl Shared {
     fn refresh_voice(&self, core: &mut Core) {
-        let active = self.media.is_available()
-            && core.members.len() >= 2
-            && core.members.contains_key(&core.owner);
+        let active = self.media.is_available() && core.voice_has_peers();
         let mut revoked = Vec::new();
         for (id, member) in &mut core.members {
             if active {
@@ -398,29 +444,36 @@ async fn socket(mut ws: WebSocket, state: Shared) {
     let Ok(Some(Ok(Message::Text(text)))) = hello else {
         return;
     };
-    let mut core = state.core.lock().await;
-    if *stop.borrow() {
-        drop(core);
-        send(&mut ws, json!({"type":"error","message":"房间已关闭"})).await;
-        return;
-    }
-    let login = serde_json::from_str(&text)
-        .map_err(|_| "邀请请求格式无效")
-        .and_then(|op| core.login(op));
-    let (id, session, mut dirty, membership) = match login {
+    let login = {
+        let mut core = state.core.lock().await;
+        // A committed handoff publishes stop before releasing its reservation.
+        let handoff_pending = core.handoff.try_lock().is_err();
+        if *stop.borrow() {
+            Err("房间已关闭")
+        } else if handoff_pending {
+            // The other host may also be waiting for its target's first snapshot.
+            Err(HANDOFF_IN_PROGRESS)
+        } else {
+            serde_json::from_str(&text)
+                .map_err(|_| "邀请请求格式无效")
+                .and_then(|op| core.login(op))
+                .map(|(id, session, dirty, membership)| {
+                    if let Some(membership) = membership {
+                        media::cleanup(&state, &mut core, id.clone(), membership);
+                    }
+                    state.refresh_voice(&mut core);
+                    core.notify();
+                    (id, session, dirty)
+                })
+        }
+    };
+    let (id, session, mut dirty) = match login {
         Ok(result) => result,
         Err(e) => {
-            drop(core);
             send(&mut ws, json!({"type":"error","message":e})).await;
             return;
         }
     };
-    if let Some(membership) = membership {
-        media::cleanup(&state, &mut core, id.clone(), membership);
-    }
-    state.refresh_voice(&mut core);
-    core.notify();
-    drop(core);
     let mut sent_epoch = None;
     let mut retry_voice = false;
     let mut sent_avatar_revision = None;
@@ -445,6 +498,8 @@ async fn socket(mut ws: WebSocket, state: Shared) {
                 let mut snapshot = core.snapshot(&id, sent_avatar_revision, &mut last_message);
                 if state.media.has_failed() {
                     snapshot["voiceUnavailable"] = json!(VOICE_SERVICE_FAILED);
+                } else if core.voice_cleanup_pending(&id) {
+                    snapshot["voicePending"] = json!(VOICE_CLEANUP_PENDING);
                 }
                 sent_avatar_revision = Some(core.avatar_revision);
                 let member = &core.members[&id];

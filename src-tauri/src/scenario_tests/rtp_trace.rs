@@ -51,6 +51,10 @@ pub(super) struct TraceFile(Option<PathBuf>);
 
 impl TraceFile {
     pub(super) fn start(measure_uplink: bool) -> Result<Self, String> {
+        if explicitly_disabled() {
+            println!("RTP trace explicitly disabled for this comparison");
+            return Ok(Self(None));
+        }
         let path = std::env::var_os("DUIPIN_TEST_RTP_TRACE").map(PathBuf::from);
         if measure_uplink || path.is_some() {
             TRACE
@@ -149,6 +153,10 @@ impl TraceFile {
 
 pub(super) fn verify_sfu_uplink(start: Instant, end: Instant) -> Result<(), String> {
     const MAX_SRTP_KBPS: f64 = 800.;
+    if explicitly_disabled() {
+        println!("SRTP uplink budget check skipped because the RTP trace is disabled");
+        return Ok(());
+    }
     let trace = TRACE.get().ok_or("SFU uplink capture was not started")?;
     let trace = trace.lock().unwrap();
     if trace.events.len() == CAPACITY {
@@ -214,7 +222,11 @@ pub(crate) fn packet(stage: &'static str, peer: EndpointId, flow: u16, data: &[u
 }
 
 pub(super) fn timeline_requested() -> bool {
-    std::env::var_os("DUIPIN_TEST_RTP_TRACE").is_some()
+    TRACE.get().is_some() && std::env::var_os("DUIPIN_TEST_RTP_TRACE").is_some()
+}
+
+fn explicitly_disabled() -> bool {
+    std::env::var("DUIPIN_TEST_DISABLE_RTP_TRACE").as_deref() == Ok("1")
 }
 
 pub(super) fn phase(stage: &'static str, player: usize) {

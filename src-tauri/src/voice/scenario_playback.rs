@@ -1,4 +1,4 @@
-use super::{attach_remote_track, audio::Playback, diagnostics::PlaybackTiming, Mixer};
+use super::{attach_remote_track, audio::Playback, diagnostics::PlaybackTiming, Mixer, PeerGain};
 use livekit::prelude::RemoteAudioTrack;
 use std::{
     sync::{Arc, Mutex},
@@ -42,6 +42,13 @@ impl ScenarioPlayback {
             });
         self.timing
             .record(interval, started.elapsed(), frames, self.rate, timing);
+    }
+
+    pub(crate) fn set_peer_gain(&self, player: &str, gain: PeerGain) {
+        self.mixer
+            .lock()
+            .unwrap()
+            .set_peer_gain(player.to_owned(), gain);
     }
 
     pub(crate) fn sample(&self) -> serde_json::Value {

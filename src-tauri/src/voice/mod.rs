@@ -33,13 +33,15 @@ use crate::diagnostics::Diagnostics;
 use audio::{AudioIo, CallAudio, CaptureControl, PreparedAudioIo, BLOCK, RATE};
 pub use devices::AudioDevices;
 use diagnostics::{
-    CallDiagnostics, ConnectingCall, PcmResidenceWindow, PcmStats, PlaybackTiming, VoiceState,
+    CallDiagnostics, CaptureTiming, ConnectingCall, PcmResidenceWindow, PcmStats, PlaybackTiming,
+    VoiceState,
 };
 
 // Decoded WebRTC sink frames are typically 10 ms each.
 const SDK_PCM_QUEUE_FRAMES: usize = 3;
 const NORMAL_PLAYOUT_SAMPLES: usize = 4 * BLOCK;
 const MIN_PCM_QUEUE_SAMPLES: usize = 6 * BLOCK;
+const NORMAL_PCM_MAX_AGE: Duration = Duration::from_millis(80);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -132,6 +134,14 @@ struct PcmBatch {
 }
 
 impl VoiceTrack {
+    fn expired_samples(&self, cutoff: Instant) -> usize {
+        self.batches
+            .iter()
+            .take_while(|batch| batch.enqueued_at < cutoff)
+            .map(|batch| batch.samples)
+            .sum()
+    }
+
     fn advance_pcm_batches(&mut self, mut samples: usize, mut consume: impl FnMut(usize, Instant)) {
         while samples != 0 {
             let batch = self.batches.front_mut().unwrap();
@@ -190,15 +200,21 @@ impl Mixer {
         callback_samples: Option<usize>,
         mixed_at: Instant,
     ) {
-        let limit = if let Some(callback_samples) = callback_samples {
+        let (limit, cutoff) = if let Some(callback_samples) = callback_samples {
             self.callback_samples = callback_samples;
-            self.playout_limit()
+            let limit = self.playout_limit();
+            // Leave a full callback's worth of time on devices with longer buffers.
+            let max_age = NORMAL_PCM_MAX_AGE.max(Duration::from_micros(
+                (limit + BLOCK) as u64 * 1_000_000 / u64::from(RATE),
+            ));
+            (limit, mixed_at.checked_sub(max_age))
         } else {
-            usize::MAX
+            (usize::MAX, None)
         };
         output.fill(0.0);
         for track in self.tracks.values_mut() {
-            let stale = track.samples.len().saturating_sub(limit);
+            let expired = cutoff.map_or(0, |cutoff| track.expired_samples(cutoff));
+            let stale = track.samples.len().saturating_sub(limit).max(expired);
             let count = (track.samples.len() - stale).min(output.len());
             let audible = !muted && track.gain != 0.0;
             track.advance_pcm_batches(stale, |_, _| {});
@@ -209,6 +225,7 @@ impl Mixer {
             });
             let queued = track.samples.drain(..stale + count);
             self.pcm_stats.trimmed_samples_total += stale as u64;
+            self.pcm_stats.expired_samples_total += expired as u64;
             if audible {
                 self.pcm_stats.unfilled_track_samples_total += (output.len() - count) as u64;
                 for (mixed, sample) in output.iter_mut().zip(queued.skip(stale)) {
@@ -834,6 +851,7 @@ impl VoiceEngine {
         self.audio.mix.lock().unwrap().reset_pcm_diagnostics();
         let call = CallAudio {
             source,
+            capture_timing: Arc::new(CaptureTiming::default()),
             playback_timing: Arc::new(PlaybackTiming::default()),
         };
         let devices = Arc::new(CallDevices::default());
@@ -1196,6 +1214,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn after_a_playout_pause_only_fresh_samples_from_a_short_queue_are_mixed() {
+        let mut mix = Mixer::default();
+        let paused = add_track(&mut mix, "paused", VecDeque::new());
+        let steady = add_track(&mut mix, "steady", VecDeque::new());
+        let start = Instant::now();
+        mix.push_remote_pcm(&paused, &[2048; BLOCK], start);
+        let resumed = start + Duration::from_millis(400);
+        mix.push_remote_pcm(&paused, &[4096; BLOCK], resumed);
+        mix.push_remote_pcm(&steady, &[8192; BLOCK], resumed);
+
+        let mut output = [0.0; BLOCK];
+        mix.mix_block(&mut output, false, Some(BLOCK), resumed);
+        assert_eq!(output, [12288.0; BLOCK]);
+        let pcm = mix.sample_pcm();
+        assert_eq!(pcm.trimmed_samples_total, BLOCK as u64);
+        assert_eq!(pcm.expired_samples_total, BLOCK as u64);
+        assert_eq!(pcm.unfilled_track_samples_total, 0);
+    }
+
+    #[tokio::test]
+    async fn playout_age_budget_accounts_for_a_long_device_callback() {
+        let mut mix = Mixer::default();
+        let sid = add_track(&mut mix, "one", VecDeque::new());
+        let start = Instant::now();
+        let demand = 12 * BLOCK;
+        let mut output = [0.0; BLOCK];
+        mix.push_remote_pcm(&sid, &[4096; BLOCK], start);
+        mix.mix_block(
+            &mut output,
+            false,
+            Some(demand),
+            start + Duration::from_millis(110),
+        );
+        assert_eq!(output, [4096.0; BLOCK]);
+        assert_eq!(mix.sample_pcm().expired_samples_total, 0);
+    }
+
+    #[tokio::test]
     async fn pcm_residence_counts_only_source_samples_mixed_in_the_window() {
         let mut mixer = Mixer::default();
         let sid = add_track(&mut mixer, "one", VecDeque::new());
@@ -1455,6 +1511,7 @@ async fn room_events(
     let sampler = Task(tokio::spawn(diagnostics.clone().sample(
         room.clone(),
         mix.clone(),
+        call.capture_timing.clone(),
         call.playback_timing.clone(),
     )));
     let mut network_ready = true;

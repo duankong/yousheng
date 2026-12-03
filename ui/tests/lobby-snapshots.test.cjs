@@ -395,3 +395,24 @@ test('room voice failure overrides late local status and stays scoped to the roo
   await lobby.retryVoice()
   assert.deepEqual(retries, [{ sessionId: next.id, action: { type: 'retryVoice' } }])
 })
+
+test('voice cleanup is shown as pending until the room issues a fresh epoch', async () => {
+  const retries = []
+  const { lobby, open, emit, push } = await createLobby({
+    lobby_action: args => retries.push(args),
+  })
+  const room = open('room')
+  const pending = 'The previous voice session is being cleaned up'
+  room.accept({ ...snapshot([]), voicePending: pending })
+  await room.connected
+  push('voice-status', { state: 'disconnected' })
+  assert.equal(lobby.voice.value.message, pending)
+  assert.equal(lobby.inVoice.value, false)
+  assert.equal(lobby.canRetryVoice.value, false)
+  await lobby.retryVoice()
+  assert.equal(retries.length, 0)
+
+  emit(room.id, snapshot([]))
+  push('voice-status', { state: 'connecting' })
+  assert.deepEqual(lobby.voice.value, { state: 'connecting' })
+})

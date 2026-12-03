@@ -170,11 +170,11 @@ impl Host {
         self.room.stop_if_empty(&self.stop).await
     }
 
-    pub(crate) async fn commit_handoff<E>(
+    pub(crate) async fn reserve_handoff<E: From<String>>(
         &self,
-        commit: impl FnOnce(bool) -> Result<(), E>,
-    ) -> Result<(), E> {
-        self.room.commit_stop(&self.stop, commit).await
+        authorize: impl FnOnce(bool) -> Result<(), E>,
+    ) -> Result<lobby::RoomHandoff, E> {
+        self.room.reserve_handoff(&self.stop, authorize).await
     }
 
     pub async fn close(self) {

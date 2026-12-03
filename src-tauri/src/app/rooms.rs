@@ -1,4 +1,5 @@
 use super::Session;
+use crate::lobby::RoomHandoff;
 use serde::Serialize;
 use std::{future::Future, sync::Arc};
 use tokio::sync::{watch, Mutex, MutexGuard, RwLock};
@@ -122,14 +123,13 @@ impl RoomState {
         })
     }
 
-    pub(super) async fn replace(
+    pub(super) async fn authorize_host_handoff(
         &self,
         opening: &RoomOpening<'_>,
         confirmed_host: Option<&str>,
-        publish: impl FnOnce() -> Session,
-    ) -> Result<(), JoinError> {
-        let mut slot = opening
-            .prepare(async { Ok(self.current.write().await) })
+    ) -> Result<Option<RoomHandoff>, JoinError> {
+        let slot = opening
+            .prepare(async { Ok(self.current.read().await) })
             .await?;
         let host = slot
             .as_ref()
@@ -139,25 +139,38 @@ impl RoomState {
                 return Err("房间已切换，请重新确认".to_owned().into());
             }
         }
-        if let Some((id, host)) = host {
-            opening
-                .prepare(async {
-                    Ok(host
-                        .commit_handoff(|occupied| {
-                            opening.commit_handoff(|| {
-                                if occupied && confirmed_host.is_none() {
-                                    return Err(JoinError::ConfirmationRequired {
-                                        session_id: id.clone(),
-                                    });
-                                }
-                                Ok(())
-                            })
-                        })
-                        .await)
-                })
-                .await??;
-        } else {
-            opening.commit_handoff(|| Ok::<(), JoinError>(()))?;
+        let Some((id, host)) = host else {
+            return Ok(None);
+        };
+        let handoff = opening
+            .prepare(async {
+                Ok(host
+                    .reserve_handoff(|occupied| {
+                        if occupied && confirmed_host.is_none() {
+                            return Err(JoinError::ConfirmationRequired {
+                                session_id: id.clone(),
+                            });
+                        }
+                        Ok(())
+                    })
+                    .await)
+            })
+            .await??;
+        Ok(Some(handoff))
+    }
+
+    pub(super) async fn replace(
+        &self,
+        opening: &RoomOpening<'_>,
+        handoff: Option<RoomHandoff>,
+        publish: impl FnOnce() -> Session,
+    ) -> Result<(), JoinError> {
+        let mut slot = opening
+            .prepare(async { Ok(self.current.write().await) })
+            .await?;
+        opening.commit_handoff()?;
+        if let Some(handoff) = handoff {
+            handoff.stop();
         }
         if let Some(session) = slot.take() {
             session.close().await;
@@ -259,32 +272,28 @@ impl Drop for RoomInstall<'_> {
 
 impl RoomOpening<'_> {
     pub(super) async fn drain(&self, slot: &mut Option<Session>) -> Result<(), String> {
-        self.commit_handoff(|| Ok::<(), String>(()))?;
+        self.commit_handoff()?;
         if let Some(session) = slot.take() {
             session.close().await;
         }
         Ok(())
     }
 
-    fn commit_handoff<E: From<String>>(
-        &self,
-        authorize: impl FnOnce() -> Result<(), E>,
-    ) -> Result<(), E> {
-        let mut result = Ok(());
+    fn commit_handoff(&self) -> Result<(), String> {
+        let mut rejection = None;
         self.state.intent.send_if_modified(|intent| {
             if matches!(intent, RoomIntent::Hosting(id) | RoomIntent::Joining(id) if Arc::ptr_eq(id, &self.id))
             {
-                result = authorize();
-                if result.is_ok() {
-                    *intent = RoomIntent::HandingOff(self.id.clone());
-                    return true;
-                }
-            } else {
-                result = Err(Self::cancellation(intent).to_owned().into());
+                *intent = RoomIntent::HandingOff(self.id.clone());
+                return true;
             }
+            rejection = Some(Self::cancellation(intent));
             false
         });
-        result
+        match rejection {
+            Some(reason) => Err(reason.into()),
+            None => Ok(()),
+        }
     }
 
     pub(super) async fn prepare<T>(
@@ -430,6 +439,73 @@ mod tests {
         assert_eq!(rooms.current.read().await.as_ref().unwrap().id, "active");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "starts the packaged LiveKit server and an iroh host endpoint"]
+    async fn cancel_while_waiting_for_target_snapshot_reopens_the_source_room() {
+        use crate::{
+            client::AcceptedRoom,
+            host::{Host, HostIdentity},
+            preferences::Profile,
+        };
+        use std::path::Path;
+
+        let storage = tempfile::tempdir().unwrap();
+        let profile = Profile::load(storage.path().join("host")).unwrap();
+        let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/livekit-server.exe");
+        let source = Box::pin(Host::start(
+            &HostIdentity::from(&profile),
+            &binary,
+            "Source".into(),
+            Diagnostics::default(),
+        ))
+        .await
+        .unwrap();
+        let gateway = source.gateway;
+        let rooms = RoomState::default();
+        let mut active = session("active");
+        active.host = Some(source);
+        *rooms.current.write().await = Some(active);
+        let diagnostics = Diagnostics::default().room(Role::Guest);
+        let guest_login = || {
+            AcceptedRoom::connect(
+                gateway,
+                serde_json::json!({
+                    "type": "hello", "inviteKey": &profile.invite_key,
+                    "identity": "b".repeat(64), "nickname": "Guest",
+                }),
+                &diagnostics,
+            )
+        };
+
+        let opening = rooms.begin_join("joining", host()).await.unwrap();
+        let reservation = rooms.authorize_host_handoff(&opening, None).await.unwrap();
+        let blocked_while_reserved = guest_login().await.is_err();
+        let mut target = Box::pin(opening.prepare(pending::<Result<(), String>>()));
+        assert!(futures_util::poll!(&mut target).is_pending());
+
+        let canceled = rooms.cancel_join("joining");
+        let stopped_waiting = matches!(futures_util::poll!(&mut target), Poll::Ready(Err(_)));
+        drop(target);
+        drop(reservation);
+        drop(opening);
+
+        let active_id = rooms.current.read().await.as_ref().unwrap().id.clone();
+        let source_admission = guest_login().await.map(|guest| guest.snapshot().clone());
+        rooms.leave("active").await.unwrap();
+
+        assert!(blocked_while_reserved);
+        assert!(
+            canceled,
+            "joining must remain cancelable until the target admits it"
+        );
+        assert!(
+            stopped_waiting,
+            "cancel must stop waiting for the target immediately"
+        );
+        assert_eq!(active_id, "active");
+        assert_eq!(source_admission.unwrap()["ownerNickname"], "Source");
+    }
+
     #[tokio::test]
     async fn cancel_while_waiting_for_host_core_never_stops_admission() {
         let (stop, stopping) = watch::channel(false);
@@ -448,9 +524,7 @@ mod tests {
         let core = room.hold_core_for_test().await;
         let rooms = RoomState::default();
         let opening = rooms.begin_join("joining", host()).await.unwrap();
-        let mut handoff = Box::pin(
-            opening.prepare(room.commit_stop(&stop, |_| opening.commit_handoff(|| Ok(())))),
-        );
+        let mut handoff = Box::pin(opening.prepare(room.reserve_handoff(&stop, |_| Ok(()))));
         assert!(futures_util::poll!(&mut handoff).is_pending());
 
         assert!(rooms.cancel_join("joining"));
@@ -471,9 +545,7 @@ mod tests {
 
         assert!(matches!(
             rooms
-                .replace(&opening, Some("previous"), || panic!(
-                    "stale confirmation accepted"
-                ))
+                .authorize_host_handoff(&opening, Some("previous"))
                 .await,
             Err(JoinError::Failed(_))
         ));

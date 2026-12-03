@@ -100,6 +100,8 @@ struct WireSnapshot<'a> {
     self_id: &'a str,
     #[serde(default)]
     voice_unavailable: Option<&'a str>,
+    #[serde(default)]
+    voice_pending: Option<&'a str>,
     #[serde(borrow)]
     members: Vec<WireMember<'a>>,
 }
@@ -154,6 +156,7 @@ fn decode_snapshot(
     let mut member_ids = HashSet::with_capacity(snapshot.members.len());
     if room_fields.iter().any(|field| field.is_empty())
         || snapshot.voice_unavailable.is_some_and(str::is_empty)
+        || snapshot.voice_pending.is_some_and(str::is_empty)
         || room.is_some_and(|expected| expected != snapshot.room_id)
         || snapshot.members.iter().any(|member| {
             member.id.is_empty() || member.name.is_empty() || !member_ids.insert(member.id)
@@ -233,6 +236,11 @@ pub struct Client {
     audio: JoinHandle<()>,
 }
 
+pub(crate) struct RoomSocket {
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    base: String,
+}
+
 pub(crate) struct AcceptedRoom {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     base: String,
@@ -245,14 +253,10 @@ pub(crate) fn emit_room(app: &AppHandle, session_id: &str, mut event: Value) {
     let _ = app.emit("lobby-event", event);
 }
 
-impl AcceptedRoom {
-    pub(crate) async fn connect(
-        port: u16,
-        mut hello: Value,
-        diagnostics: &RoomDiagnostics,
-    ) -> Result<Self, String> {
+impl RoomSocket {
+    pub(crate) async fn open(port: u16, diagnostics: &RoomDiagnostics) -> Result<Self, String> {
         let base = format!("ws://127.0.0.1:{port}");
-        let (mut ws, _) = diagnostics
+        let (ws, _) = diagnostics
             .measure(RoomPhase::OpenRoomSocket, async {
                 timeout(Duration::from_secs(10), connect_async(format!("{base}/ws")))
                     .await
@@ -260,30 +264,57 @@ impl AcceptedRoom {
                     .map_err(|e| format!("无法连接房间：{e}"))
             })
             .await?;
+        Ok(Self { ws, base })
+    }
+
+    pub(crate) async fn admit(
+        self,
+        mut hello: Value,
+        diagnostics: &RoomDiagnostics,
+    ) -> Result<AcceptedRoom, String> {
+        let Self { mut ws, base } = self;
         hello["roomProtocol"] = ROOM_PROTOCOL.into();
         let mut chat_cursor = ChatCursor::default();
         let initial = diagnostics
             .measure(RoomPhase::FirstRoomSnapshot, async {
-                ws.send(Message::Text(hello.to_string().into()))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let first = timeout(Duration::from_secs(10), ws.next())
-                    .await
-                    .map_err(|_| "房间没有回应".to_owned())?
-                    .ok_or("房间已关闭")?
-                    .map_err(|e| e.to_string())?;
-                let mut initial = serde_json::from_str(first.to_text().map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-                decode_snapshot(&mut initial, None, &mut chat_cursor)?;
-                Ok::<_, String>(initial)
+                timeout(Duration::from_secs(10), async {
+                    ws.send(Message::Text(hello.to_string().into()))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let first = ws
+                        .next()
+                        .await
+                        .ok_or("房间已关闭")?
+                        .map_err(|e| e.to_string())?;
+                    let mut initial =
+                        serde_json::from_str(first.to_text().map_err(|e| e.to_string())?)
+                            .map_err(|e| e.to_string())?;
+                    decode_snapshot(&mut initial, None, &mut chat_cursor)?;
+                    Ok::<_, String>(initial)
+                })
+                .await
+                .map_err(|_| "房间没有回应".to_owned())?
             })
             .await?;
-        Ok(Self {
+        Ok(AcceptedRoom {
             ws,
             base,
             initial,
             chat_cursor,
         })
+    }
+}
+
+impl AcceptedRoom {
+    pub(crate) async fn connect(
+        port: u16,
+        hello: Value,
+        diagnostics: &RoomDiagnostics,
+    ) -> Result<Self, String> {
+        RoomSocket::open(port, diagnostics)
+            .await?
+            .admit(hello, diagnostics)
+            .await
     }
 
     pub(crate) fn snapshot(&self) -> &Value {
