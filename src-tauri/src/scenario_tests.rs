@@ -253,31 +253,42 @@ async fn feed_tone(source: &NativeAudioSource, hz: f64) -> Result<()> {
 const MARKER_COUNT: usize = 10;
 const MARKER_SLOT_MS: u64 = 160;
 const MARKER_LENGTH_MS: u64 = 80;
-const PLAYERS: usize = 4;
+const DEFAULT_PLAYERS: usize = 4;
+const MAX_PLAYERS: usize = 5;
 const TIMELINE_INTERVAL: Duration = Duration::from_millis(500);
 const INJECTED_PAUSE: Duration = Duration::from_millis(60);
 type MarkerTimes = [OnceLock<Instant>; MARKER_COUNT];
+type FaultWindow = (Instant, Instant);
 
 #[derive(Default)]
 struct AudioProbe {
     start: OnceLock<Instant>,
+    players: usize,
+    active_talkers: usize,
     long_run: bool,
     pause_playout: bool,
     pause_sender: bool,
-    sent: [MarkerTimes; PLAYERS],
+    relay_stall: bool,
+    playout_pause: OnceLock<FaultWindow>,
+    sender_pause: OnceLock<FaultWindow>,
+    sent: [MarkerTimes; MAX_PLAYERS],
     stop: AtomicBool,
-    input_frames: [AtomicU64; PLAYERS],
-    max_input_gap_us: [AtomicU64; PLAYERS],
-    max_capture_call_us: [AtomicU64; PLAYERS],
+    input_frames: [AtomicU64; MAX_PLAYERS],
+    max_input_gap_us: [AtomicU64; MAX_PLAYERS],
+    max_capture_call_us: [AtomicU64; MAX_PLAYERS],
 }
 
 impl AudioProbe {
+    fn all_speaking(&self) -> bool {
+        self.active_talkers == self.players
+    }
+
     fn marker_slot_ms(&self) -> u64 {
         MARKER_SLOT_MS * if self.long_run { 4 } else { 1 }
     }
 
     fn marker_window_ms(&self) -> u64 {
-        self.marker_slot_ms() * (PLAYERS * MARKER_COUNT) as u64
+        self.marker_slot_ms() * (self.players * MARKER_COUNT) as u64
     }
 
     fn observation_ms(&self) -> u64 {
@@ -351,17 +362,14 @@ async fn feed_probe(
     probe: &AudioProbe,
 ) -> Result<()> {
     let regular = tone_block(base);
+    let silence = [0; 480];
     let markers: [_; MARKER_COUNT] =
         std::array::from_fn(|number| tone_block(marker_frequency(sender, number)));
     let period = Duration::from_millis(10);
     let marker_slot_ms = probe.marker_slot_ms();
     let observation = Duration::from_millis(probe.observation_ms());
-    let pause_offset = Duration::from_millis(if probe.long_run {
-        // Between the fourth and fifth long-run markers.
-        2300
-    } else {
-        probe.marker_window_ms() + 180
-    });
+    // Between the fourth and fifth long-run markers.
+    let pause_offset = Duration::from_millis(2300);
     let mut pause_sender = probe.pause_sender && sender == 1;
     let mut next = Instant::now();
     let mut previous_frame = next;
@@ -381,6 +389,9 @@ async fn feed_probe(
             let before = Instant::now();
             thread::sleep(INJECTED_PAUSE);
             let resumed = Instant::now();
+            probe.sender_pause.set((before, resumed)).unwrap();
+            rtp_trace::phase_at("capture-pause-start", sender, before.into_std());
+            rtp_trace::phase_at("capture-pause-resume", sender, resumed.into_std());
             println!(
                 "guest 1 injected sender pause: requested=60 ms actual={:.1} ms PCM injection gap={:.1} ms",
                 (resumed - before).as_secs_f64() * 1000.,
@@ -408,10 +419,16 @@ async fn feed_probe(
         {
             let elapsed_ms = elapsed.as_millis() as u64;
             let slot = (elapsed_ms / marker_slot_ms) as usize;
-            let number = slot / PLAYERS;
+            let lead = slot % probe.players;
+            let number = slot / probe.players;
+            let marker_start = if probe.all_speaking() { 0 } else { 120 };
+            if (sender + probe.players - lead) % probe.players >= probe.active_talkers {
+                samples = &silence;
+            }
             if number < markers.len()
-                && slot % PLAYERS == sender
-                && elapsed_ms % marker_slot_ms < MARKER_LENGTH_MS
+                && lead == sender
+                && (marker_start..marker_start + MARKER_LENGTH_MS)
+                    .contains(&(elapsed_ms % marker_slot_ms))
             {
                 probe.sent[sender][number].get_or_init(|| {
                     rtp_trace::marker("input", sender, None, number, now.into_std());
@@ -457,9 +474,23 @@ struct MeasuredPath {
     longest_gap: usize,
     current_quiet: usize,
     longest_quiet: usize,
+    last_pcm_at: Option<Instant>,
+    last_recognized_at: Option<Instant>,
+    longest_pcm_pause: Duration,
+    longest_unrecognized_elapsed: Duration,
+    recognition_times: Vec<Instant>,
+    injected_playout_pause: Option<Duration>,
 }
 
 impl MeasuredPath {
+    fn end_window(&mut self, start: Instant, deadline: Instant) {
+        let from_pcm = deadline.saturating_duration_since(self.last_pcm_at.unwrap_or(start));
+        self.longest_pcm_pause = self.longest_pcm_pause.max(from_pcm);
+        let from_tone =
+            deadline.saturating_duration_since(self.last_recognized_at.unwrap_or(start));
+        self.longest_unrecognized_elapsed = self.longest_unrecognized_elapsed.max(from_tone);
+    }
+
     fn observe(
         &mut self,
         samples: &[i16],
@@ -504,7 +535,22 @@ impl MeasuredPath {
                 }
             }
         }
-        if at >= probe.schedule() {
+        let start = probe.schedule();
+        if (start..probe.deadline()).contains(&at) {
+            let block_time = Duration::from_micros(samples.len() as u64 * 1_000_000 / 48_000);
+            let pcm_pause = at
+                .saturating_duration_since(self.last_pcm_at.unwrap_or(start))
+                .saturating_sub(block_time);
+            if power_fraction <= 0.5
+                && self.receiver == 1
+                && self.last_pcm_at.zip(probe.playout_pause.get()).is_some_and(
+                    |(previous_pcm, &(started, resumed))| previous_pcm <= started && at >= resumed,
+                )
+            {
+                self.injected_playout_pause = Some(pcm_pause);
+            }
+            self.longest_pcm_pause = self.longest_pcm_pause.max(pcm_pause);
+            self.last_pcm_at = Some(at);
             self.delivered += samples.len();
             if audible {
                 self.current_quiet = 0;
@@ -512,7 +558,20 @@ impl MeasuredPath {
                 self.current_quiet += samples.len();
                 self.longest_quiet = self.longest_quiet.max(self.current_quiet);
             }
+            // A missing callback has no samples to classify. Count elapsed time
+            // up to the next recognized block, including the time it was absent.
+            let elapsed = at.saturating_duration_since(self.last_recognized_at.unwrap_or(start));
+            let gap = if recognized {
+                elapsed.saturating_sub(block_time)
+            } else {
+                elapsed
+            };
+            self.longest_unrecognized_elapsed = self.longest_unrecognized_elapsed.max(gap);
             if recognized {
+                self.last_recognized_at = Some(at);
+                if probe.pause_playout || probe.pause_sender || probe.relay_stall {
+                    self.recognition_times.push(at);
+                }
                 self.current_gap = 0;
             } else {
                 self.unrecognized += samples.len();
@@ -520,6 +579,65 @@ impl MeasuredPath {
                 self.longest_gap = self.longest_gap.max(self.current_gap);
             }
         }
+    }
+}
+
+#[test]
+fn continuity_includes_time_with_no_callback() {
+    let start = Instant::now();
+    let probe = AudioProbe {
+        players: DEFAULT_PLAYERS,
+        active_talkers: DEFAULT_PLAYERS,
+        ..Default::default()
+    };
+    probe.start.set(start).unwrap();
+    let mut path = MeasuredPath::default();
+    let tone = tone_block(500.);
+    path.observe(&tone, 500., start, &probe, 0.16);
+    path.observe(
+        &[0; 480],
+        500.,
+        start + Duration::from_millis(10),
+        &probe,
+        0.16,
+    );
+    path.observe(&tone, 500., start + Duration::from_millis(70), &probe, 0.16);
+    assert_eq!(path.longest_gap, 480);
+    assert_eq!(path.longest_pcm_pause, Duration::from_millis(50));
+    assert_eq!(path.longest_unrecognized_elapsed, Duration::from_millis(60));
+    path.end_window(start, start + Duration::from_millis(150));
+    assert_eq!(path.longest_unrecognized_elapsed, Duration::from_millis(80));
+}
+
+#[test]
+fn only_a_real_callback_gap_spanning_the_injected_pause_counts() {
+    let start = Instant::now();
+    let time = |ms| start + Duration::from_millis(ms);
+    let probe = AudioProbe {
+        players: DEFAULT_PLAYERS,
+        active_talkers: DEFAULT_PLAYERS,
+        ..Default::default()
+    };
+    probe.start.set(start).unwrap();
+    probe.playout_pause.set((time(100), time(160))).unwrap();
+
+    for (callbacks, expected) in [
+        (
+            &[0, 80, 90, 165, 175, 265][..],
+            Some(Duration::from_millis(65)),
+        ),
+        (&[0, 80, 90, 120, 150, 165, 175, 265][..], None),
+        (&[165, 175, 265][..], None),
+    ] {
+        let mut path = MeasuredPath {
+            receiver: 1,
+            ..Default::default()
+        };
+        for &at in callbacks {
+            path.observe(&[0; 480], 500., time(at), &probe, 0.16);
+        }
+        assert!(path.longest_pcm_pause >= Duration::from_millis(80));
+        assert_eq!(path.injected_playout_pause, expected);
     }
 }
 
@@ -544,6 +662,7 @@ async fn measure_track(
         }
         path.observe(&frame.data, base, at, probe, 0.60);
     }
+    path.end_window(probe.schedule(), probe.deadline());
     Ok(path)
 }
 
@@ -570,13 +689,7 @@ async fn measure_playout(
         let period = Duration::from_millis(10);
         let deadline = probe.deadline();
         let mut pause_at = (probe.pause_playout && receiver == 1).then(|| {
-            // The long run has a wide gap between markers. The short run has
-            // a marker-free tail after the final slot.
-            let offset_ms = if probe.long_run {
-                8 * probe.marker_slot_ms() + probe.marker_slot_ms() / 2
-            } else {
-                probe.marker_window_ms() + 180
-            };
+            let offset_ms = 8 * probe.marker_slot_ms() + probe.marker_slot_ms() / 2;
             probe.schedule() + Duration::from_millis(offset_ms)
         });
         // Match the device path: drain from the moment the sink attaches, including
@@ -593,9 +706,13 @@ async fn measure_playout(
                 pause_at = None;
                 let before = Instant::now();
                 thread::sleep(INJECTED_PAUSE);
+                let resumed = Instant::now();
+                probe.playout_pause.set((before, resumed)).unwrap();
+                rtp_trace::phase_at("playout-pause-start", receiver, before.into_std());
+                rtp_trace::phase_at("playout-pause-resume", receiver, resumed.into_std());
                 println!(
                     "guest 1 injected playout pause: requested=60 ms actual={:.1} ms",
-                    before.elapsed().as_secs_f64() * 1000.
+                    (resumed - before).as_secs_f64() * 1000.
                 );
             }
             let callback = Instant::now();
@@ -636,6 +753,9 @@ async fn measure_playout(
                 playback.sample(),
             );
         }
+        for (path, _) in &mut paths {
+            path.end_window(probe.schedule(), deadline);
+        }
         paths.into_iter().map(|(path, _)| path).collect()
     })
     .await
@@ -649,8 +769,8 @@ fn latency_ms(sorted: &[Duration], percentile: usize) -> f64 {
         .map_or(f64::NAN, |value| value.as_secs_f64() * 1000.)
 }
 
-fn report_probe(endpoint: &str, paths: &[MeasuredPath], observation_ms: u64) -> Result<()> {
-    let expected = observation_ms as usize * 48;
+fn report_probe(endpoint: &str, paths: &[MeasuredPath], probe: &AudioProbe) -> Result<()> {
+    let expected = probe.observation_ms() as usize * 48;
     let minimum_delivered = expected * 95 / 100;
     let mut all = Vec::new();
     for path in paths {
@@ -670,6 +790,21 @@ fn report_probe(endpoint: &str, paths: &[MeasuredPath], observation_ms: u64) -> 
             path.longest_gap as f64 / 48.,
             path.longest_quiet as f64 / 48.,
         );
+        println!(
+            "{endpoint} {} -> {}: p99={:.1} ms, longest PCM arrival pause={:.1} ms{}",
+            path.sender + 1,
+            path.receiver + 1,
+            latency_ms(&marks, 99),
+            path.longest_pcm_pause.as_secs_f64() * 1000.,
+            if probe.all_speaking() {
+                format!(
+                    ", longest elapsed tone interruption={:.1} ms",
+                    path.longest_unrecognized_elapsed.as_secs_f64() * 1000.
+                )
+            } else {
+                String::new()
+            },
+        );
         all.extend(marks);
     }
     all.sort_unstable();
@@ -683,15 +818,16 @@ fn report_probe(endpoint: &str, paths: &[MeasuredPath], observation_ms: u64) -> 
         latency_ms(&all, 99),
         latency_ms(&all, 100),
     );
-    if paths.len() != PLAYERS * (PLAYERS - 1)
+    if paths.len() != probe.players * (probe.players - 1)
         || paths.iter().any(|path| {
             path.marks.iter().flatten().count() < MARKER_COUNT - 1
                 || path.delivered < minimum_delivered
-                || path.unrecognized > path.delivered / 20
+                || (probe.all_speaking() && path.unrecognized > path.delivered / 20)
         })
     {
         return Err(format!(
-            "four-player {endpoint} PCM lost markers or sustained audio"
+            "{}-player {endpoint} PCM lost markers or sustained audio",
+            probe.players
         ));
     }
     Ok(())
@@ -864,7 +1000,7 @@ async fn two_clients() -> Result<()> {
 #[ignore = "starts real packaged LiveKit, native WebRTC and iroh endpoints"]
 async fn four_players_exchange_pcm_and_chat_through_iroh() -> Result<()> {
     let experiment = async {
-        let run = tunnel::with_requested_relay(four_players());
+        let run = tunnel::with_requested_relay(multi_player_call());
         if let Ok(value) = std::env::var("DUIPIN_TEST_DATAGRAM_SEND_BUFFER_BYTES") {
             let bytes = value
                 .parse::<usize>()
@@ -888,8 +1024,19 @@ async fn four_players_exchange_pcm_and_chat_through_iroh() -> Result<()> {
     }
 }
 
-async fn four_players() -> Result<()> {
-    let trace = rtp_trace::TraceFile::start(tunnel::limited_relay_requested())?;
+async fn multi_player_call() -> Result<()> {
+    let players = if std::env::var("DUIPIN_TEST_FIVE_PLAYERS").as_deref() == Ok("1") {
+        MAX_PLAYERS
+    } else {
+        DEFAULT_PLAYERS
+    };
+    let mixed_routes = std::env::var("DUIPIN_TEST_MIXED_RELAY").as_deref() == Ok("1");
+    if mixed_routes && tunnel::host_relay_outgoing_bytes().is_none() {
+        return Err("mixed routes require the loopback host relay observer".into());
+    }
+    let trace = rtp_trace::TraceFile::start(
+        tunnel::limited_relay_requested() || tunnel::host_relay_outgoing_bytes().is_some(),
+    )?;
     let export_diagnostics = std::env::var_os("DUIPIN_TEST_TRANSPORT_DIAGNOSTICS_DIR");
     let inject_host_receive =
         std::env::var("DUIPIN_TEST_HOST_UDP_RECEIVE_FAULT").as_deref() == Ok("1");
@@ -898,11 +1045,14 @@ async fn four_players() -> Result<()> {
     let host_identity = HostIdentity::from(&host_profile);
     let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/livekit-server.exe");
     let diagnostics = crate::diagnostics::Diagnostics::default();
-    let start_host = Host::start(
-        &host_identity,
-        &binary,
-        host_profile.settings.nickname.clone(),
-        diagnostics.clone(),
+    let start_host = crate::network::TEST_RELAY_WITH_IP.scope(
+        mixed_routes,
+        Host::start(
+            &host_identity,
+            &binary,
+            host_profile.settings.nickname.clone(),
+            diagnostics.clone(),
+        ),
     );
     let (host, injection) = if inject_host_receive {
         let (fault, injection) = crate::network::TestHostReceiveFault::for_srtp();
@@ -917,21 +1067,52 @@ async fn four_players() -> Result<()> {
     };
     let mut guests = Vec::new();
     let scenario = async {
+        // A mixed-room invite needs the relay even when the host can already be dialed by IP.
+        if mixed_routes {
+            host.overlay.wait_for_relay().await?;
+        }
         let invite = Ticket::parse(&host.overlay.share_invite(host_profile.invite_key).await?)?;
-        for _ in 0..3 {
+        if mixed_routes {
+            let carries_local_relay = crate::network::TEST_RELAY.with(|relays| {
+                invite
+                    .address
+                    .relay_urls()
+                    .any(|url| relays.get(url).is_some())
+            });
+            if !carries_local_relay || invite.address.ip_addrs().next().is_none() {
+                return Err(
+                    "mixed-route fixture needs a host invite with both IP and local relay".into(),
+                );
+            }
+        }
+        for index in 0..players - 1 {
             let diagnostics = if export_diagnostics.is_some() {
                 diagnostics.clone()
             } else {
                 crate::diagnostics::Diagnostics::default()
             };
             let room = diagnostics.room(crate::diagnostics::Role::Guest);
-            guests.push(GuestEndpoint::start(&invite, &room).await?);
+            let with_ip = mixed_routes && index % 2 == 0;
+            // Keep iroh's bind and dial state out of the nested relay fixture's test stack.
+            guests.push(
+                crate::network::TEST_RELAY_WITH_IP
+                    .scope(with_ip, Box::pin(GuestEndpoint::start(&invite, &room)))
+                    .await?,
+            );
         }
-        exercise_four_players(&host, &guests, &invite.key, storage.path(), injection).await
+        exercise_players(
+            &host,
+            &guests,
+            &invite.key,
+            storage.path(),
+            injection,
+            mixed_routes,
+        )
+        .await
     };
     let result = timeout(Duration::from_secs(100), scenario)
         .await
-        .map_err(|_| "four-player iroh scenario timed out".to_string());
+        .map_err(|_| format!("{players}-player iroh scenario timed out"));
     join_all(guests.into_iter().map(GuestEndpoint::close)).await;
     host.close().await;
     if export_diagnostics.is_some() || inject_host_receive {
@@ -966,12 +1147,13 @@ async fn four_players() -> Result<()> {
     result?
 }
 
-async fn exercise_four_players(
+async fn exercise_players(
     host: &Host,
     guests: &[GuestEndpoint],
     key: &str,
     storage: &Path,
     injection: Option<crate::network::HostReceiveInjection>,
+    mixed_routes: bool,
 ) -> Result<()> {
     let (host_ws, snapshot) = login(host.gateway, key, &host.credential, None).await?;
     rtp_trace::phase("room-admitted", 0);
@@ -979,7 +1161,8 @@ async fn exercise_four_players(
     let host_id = snapshot["selfId"].as_str().ok_or("no host id")?;
     let mut lobbies = vec![(host_ws, host.gateway)];
     let mut tones = vec![(host_id.to_string(), 500.)];
-    for (index, (guest, frequency)) in guests.iter().zip([800., 1100., 1400.]).enumerate() {
+    for (index, guest) in guests.iter().enumerate() {
+        let frequency = 500. + 300. * (index + 1) as f64;
         let profile = Profile::load(storage.join(format!("guest-{index}")))?;
         let credential = profile.player_credential(&host.overlay.id());
         let (ws, snapshot) = login(guest.gateway, key, &credential, Some(guest.media)).await?;
@@ -992,6 +1175,22 @@ async fn exercise_four_players(
         }
         lobbies.push((ws, guest.gateway));
         tones.push((guest_id.to_string(), frequency));
+    }
+    let players = tones.len();
+    let active_talkers = match std::env::var("DUIPIN_TEST_ACTIVE_TALKERS") {
+        Ok(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|value| (1..=players).contains(value))
+            .ok_or_else(|| format!("DUIPIN_TEST_ACTIVE_TALKERS must be in 1..={players}"))?,
+        Err(_) => players,
+    };
+    let pause_playout = std::env::var("DUIPIN_TEST_PLAYOUT_PAUSE").as_deref() == Ok("1");
+    let pause_sender = std::env::var("DUIPIN_TEST_SENDER_PAUSE").as_deref() == Ok("1");
+    let relay_stall = tunnel::host_relay_stall_requested();
+    let inject_fault = injection.is_some() || relay_stall || pause_playout || pause_sender;
+    if inject_fault && active_talkers != players {
+        return Err("fault drills require continuous tones from all players".into());
     }
     let stagger_rtc = std::env::var("DUIPIN_TEST_STAGGER_RTC").as_deref() == Ok("1");
     let mut calls = join_all(lobbies.iter_mut().zip(&tones).enumerate().map(
@@ -1019,17 +1218,21 @@ async fn exercise_four_players(
         .map(|(index, (id, _))| (id.as_str(), format!("player {} in voice", index + 1)))
         .collect();
     let probe = Arc::new(AudioProbe {
-        long_run: injection.is_some()
+        players,
+        active_talkers,
+        long_run: inject_fault
+            || active_talkers != players
             || std::env::var("DUIPIN_TEST_LONG_VOICE_PROBE").as_deref() == Ok("1"),
-        pause_playout: std::env::var("DUIPIN_TEST_PLAYOUT_PAUSE").as_deref() == Ok("1"),
-        pause_sender: std::env::var("DUIPIN_TEST_SENDER_PAUSE").as_deref() == Ok("1"),
+        pause_playout,
+        pause_sender,
+        relay_stall,
         ..Default::default()
     });
     let mut feeds = JoinSet::new();
     let exercise = async {
         let tones = &tones;
         let probe = &probe;
-        let chat_start = Barrier::new(tones.len() + 1);
+        let chat_start = Barrier::new(tones.len() + 2);
         let chat_start = &chat_start;
         let mut listeners = Vec::new();
         for (index, (call, (id, frequency))) in calls.iter_mut().zip(tones).enumerate() {
@@ -1057,10 +1260,14 @@ async fn exercise_four_players(
             });
         }
         let chat = async {
+            verify_iroh_routes(guests, mixed_routes).await?;
             chat_start.wait().await;
-            probe.schedule();
+            let start = probe.schedule();
+            let end = start + Duration::from_millis(probe.marker_window_ms());
+            rtp_trace::phase_at("probe-start", 0, start.into_std());
+            rtp_trace::phase_at("probe-end", 0, end.into_std());
             println!(
-                "measuring four active PCM senders for {} ms (staggered RTC start: {stagger_rtc})",
+                "measuring {active_talkers} of {players} active PCM senders for {} ms (staggered RTC start: {stagger_rtc})",
                 probe.observation_ms()
             );
             let injected_at = if let Some(sender) = injection {
@@ -1081,6 +1288,23 @@ async fn exercise_four_players(
             } else {
                 None
             };
+            let relay_window = if relay_stall {
+                tokio::time::sleep_until(probe.schedule() + Duration::from_millis(2_880)).await;
+                let report = tunnel::stall_host_relay()
+                    .await?
+                    .ok_or("host relay stall fixture was not started")?;
+                println!(
+                    "host relay forwarding held for {:.1} ms, proxy held {} of {} bytes",
+                    (report.resumed_at - report.started_at).as_secs_f64() * 1000.,
+                    report.held_bytes,
+                    report.buffer_limit
+                );
+                rtp_trace::phase_at("relay-stall-start", 0, report.started_at.into_std());
+                rtp_trace::phase_at("relay-stall-resume", 0, report.resumed_at.into_std());
+                Some((report.started_at, report.resumed_at))
+            } else {
+                None
+            };
             let exchanges = lobbies
                 .iter_mut()
                 .zip(&messages)
@@ -1093,10 +1317,15 @@ async fn exercise_four_players(
                 Ok(())
             };
             tokio::try_join!(try_join_all(exchanges), contention)?;
-            Ok::<_, String>(injected_at)
+            Ok::<_, String>((injected_at, relay_window))
+        };
+        let relay_uplink = async {
+            chat_start.wait().await;
+            observe_relay_uplink(probe).await
         };
         let verification = async {
-            let (directions, injected_at) = tokio::try_join!(try_join_all(listeners), chat)?;
+            let (directions, (injected_at, relay_window), ()) =
+                tokio::try_join!(try_join_all(listeners), chat, relay_uplink)?;
             let (decoded, rendered): (Vec<_>, Vec<_>) = directions.into_iter().unzip();
             let decoded = decoded.into_iter().flatten().collect::<Vec<_>>();
             let rendered = rendered.into_iter().flatten().collect::<Vec<_>>();
@@ -1116,10 +1345,53 @@ async fn exercise_four_players(
                 }
                 println!("verified pre-fault and post-fault markers and post-fault shared chat");
             }
+            if let Some(window) = probe.playout_pause.get().copied() {
+                let affected = || rendered.iter().filter(|path| path.receiver == 1);
+                if affected().any(|path| {
+                    !path
+                        .injected_playout_pause
+                        .is_some_and(|pause| pause >= Duration::from_millis(45))
+                }) {
+                    return Err(
+                        "injected playout pause was not measured on every affected path".into(),
+                    );
+                }
+                report_recovery("local playout pause", "mixed callback", window, affected())?;
+            }
+            if let Some(window) = probe.sender_pause.get().copied() {
+                report_recovery(
+                    "local capture pause",
+                    "decoded",
+                    window,
+                    decoded.iter().filter(|path| path.sender == 1),
+                )?;
+                report_recovery(
+                    "local capture pause",
+                    "mixed callback",
+                    window,
+                    rendered.iter().filter(|path| path.sender == 1),
+                )?;
+            }
+            if let Some(window) = relay_window {
+                report_recovery("host relay forwarding stall", "decoded", window, &decoded)?;
+                report_recovery(
+                    "host relay forwarding stall",
+                    "mixed callback",
+                    window,
+                    &rendered,
+                )?;
+                println!("verified post-stall shared chat");
+            }
+            if (pause_playout && probe.playout_pause.get().is_none())
+                || (pause_sender && probe.sender_pause.get().is_none())
+            {
+                return Err("requested local pause did not run".into());
+            }
             for (sender, (gap, capture)) in probe
                 .max_input_gap_us
                 .iter()
                 .zip(&probe.max_capture_call_us)
+                .take(players)
                 .enumerate()
             {
                 println!(
@@ -1130,13 +1402,20 @@ async fn exercise_four_players(
                     probe.input_frames[sender].load(Ordering::Relaxed),
                 );
             }
-            let decoded = report_probe("decoded", &decoded, probe.observation_ms());
+            let decoded = report_probe("decoded", &decoded, probe);
             println!("mixed callback low-level runs describe the entire receiver mix");
-            let rendered = report_probe("mixed callback", &rendered, probe.observation_ms());
-            let uplink = if tunnel::limited_relay_requested() {
+            let rendered = report_probe("mixed callback", &rendered, probe);
+            let uplink = if rtp_trace::timeline_requested()
+                || tunnel::limited_relay_requested()
+                || tunnel::host_relay_outgoing_bytes().is_some()
+            {
                 let start = probe.schedule().into_std();
                 let end = start + Duration::from_millis(probe.marker_window_ms());
-                rtp_trace::verify_sfu_uplink(start, end)
+                let budget = (players == DEFAULT_PLAYERS
+                    && !mixed_routes
+                    && tunnel::limited_relay_requested())
+                .then_some(800.);
+                rtp_trace::report_sfu_uplink(start, end, budget)
             } else {
                 Ok(())
             };
@@ -1155,7 +1434,7 @@ async fn exercise_four_players(
         exercise,
     )
     .await
-    .unwrap_or_else(|_| Err("four-player media and chat timed out".into()));
+    .unwrap_or_else(|_| Err(format!("{players}-player media and chat timed out")));
     probe.stop.store(true, Ordering::Relaxed);
     while let Some(feed) = feeds.join_next().await {
         result = result.and(feed.map_err(err).and_then(|result| result));
@@ -1167,24 +1446,104 @@ async fn exercise_four_players(
     )
     .await;
     result?;
-    let expected = if tunnel::expect_relay() {
-        "relay"
-    } else {
-        "direct"
-    };
-    for (guest, (id, _)) in guests.iter().zip(tones.iter().skip(1)) {
-        let actual = guest
-            .selected_transport()
-            .ok_or("iroh has no selected path")?;
-        if actual != expected {
+    let routes = verify_iroh_routes(guests, mixed_routes).await?;
+    println!(
+        "verified {} decoded and mixed PCM paths and {players}-player chat through iroh {}",
+        players * (players - 1),
+        routes.join(", ")
+    );
+    Ok(())
+}
+
+async fn verify_iroh_routes(guests: &[GuestEndpoint], mixed: bool) -> Result<Vec<&'static str>> {
+    let expected = (0..guests.len())
+        .map(|index| {
+            if tunnel::expect_relay() && (!mixed || index % 2 != 0) {
+                "relay"
+            } else {
+                "direct"
+            }
+        })
+        .collect::<Vec<_>>();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let selected = guests
+            .iter()
+            .map(GuestEndpoint::selected_transport)
+            .collect::<Vec<_>>();
+        if selected
+            .iter()
+            .copied()
+            .eq(expected.iter().copied().map(Some))
+        {
+            return Ok(expected);
+        }
+        if Instant::now() >= deadline {
             return Err(format!(
-                "guest {id}: expected iroh {expected}, selected {actual}"
+                "iroh route mismatch: expected {expected:?}, selected {selected:?}"
             ));
         }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+async fn observe_relay_uplink(probe: &AudioProbe) -> Result<()> {
+    if tunnel::host_relay_outgoing_bytes().is_none() {
+        return Ok(());
+    }
+    tokio::time::sleep_until(probe.schedule()).await;
+    let start = Instant::now();
+    let before = tunnel::host_relay_outgoing_bytes().unwrap();
+    tokio::time::sleep_until(probe.schedule() + Duration::from_millis(probe.marker_window_ms()))
+        .await;
+    let bytes = tunnel::host_relay_outgoing_bytes().unwrap() - before;
+    let seconds = start.elapsed().as_secs_f64();
     println!(
-        "verified 12 decoded and mixed PCM paths and four-player chat through iroh {expected}"
+        "host outer relay uplink: {:.1} kb/s TCP payload, {bytes} bytes over {seconds:.3} s",
+        bytes as f64 * 8. / (seconds * 1000.)
     );
+    if bytes == 0 {
+        return Err("no relayed host TCP payload during the measurement".into());
+    }
+    Ok(())
+}
+
+fn report_recovery<'a>(
+    fault: &str,
+    endpoint: &str,
+    (started, resumed): FaultWindow,
+    paths: impl IntoIterator<Item = &'a MeasuredPath>,
+) -> Result<()> {
+    for path in paths {
+        let previous = path
+            .recognition_times
+            .iter()
+            .rev()
+            .find(|&&at| at < started);
+        let after = path.recognition_times.iter().find(|&&at| at >= resumed);
+        let (Some(&previous), Some(&after)) = (previous, after) else {
+            return Err(format!(
+                "{endpoint} {} -> {}: no tone before and after {fault}",
+                path.sender + 1,
+                path.receiver + 1
+            ));
+        };
+        let longest = path
+            .recognition_times
+            .windows(2)
+            .filter(|pair| pair[1] >= started && pair[0] <= resumed)
+            .map(|pair| (pair[1] - pair[0]).saturating_sub(Duration::from_millis(10)))
+            .max()
+            .unwrap_or_default();
+        println!(
+            "{fault}, {endpoint} {} -> {}: first recognized tone {:.1} ms after resume, last before / first after {:.1} ms apart, longest overlapping tone interruption {:.1} ms",
+            path.sender + 1,
+            path.receiver + 1,
+            (after - resumed).as_secs_f64() * 1000.,
+            (after - previous).as_secs_f64() * 1000.,
+            longest.as_secs_f64() * 1000.,
+        );
+    }
     Ok(())
 }
 

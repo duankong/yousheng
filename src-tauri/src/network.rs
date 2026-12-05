@@ -10,6 +10,7 @@ use iroh::{
 };
 use std::{
     collections::HashMap,
+    future::Future,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -64,6 +65,7 @@ pub(crate) enum TransportEvent {
         forwarded_udp_stream_queue_admitted_bytes: u64,
         forwarded_udp_receive_admitted_packets: u64,
         forwarded_udp_receive_admitted_bytes: u64,
+        forwarded_udp_local_send_errors: u64,
         host_udp_receive_errors: u64,
         host_udp_receive_recoveries: u64,
         media_stream_fallbacks: u64,
@@ -119,6 +121,7 @@ struct MediaCounters {
     udp_datagram: UdpPayloadCounters,
     udp_stream_queue: UdpPayloadCounters,
     udp_receive: UdpPayloadCounters,
+    local_send_errors: AtomicU64,
     host_receive_errors: AtomicU64,
     host_receive_recoveries: AtomicU64,
     oversized: AtomicU64,
@@ -130,6 +133,21 @@ struct MediaCounters {
     write_timeouts: AtomicU64,
     send_errors: AtomicU64,
     finished: AtomicU64,
+}
+
+impl MediaCounters {
+    async fn forward_to_local_udp(
+        &self,
+        payload_bytes: usize,
+        send: impl Future<Output = std::io::Result<usize>>,
+    ) {
+        self.udp_receive.record(payload_bytes);
+        // Local UDP failures affect this packet only. Keep the bridge serving
+        // voice on other packets and TCP streams for the lobby and chat.
+        if send.await.is_err() {
+            self.local_send_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 fn transport_label(address: &TransportAddr) -> &'static str {
@@ -194,6 +212,7 @@ fn observe_transport(
                 forwarded_udp_stream_queue_admitted_bytes: stream_queue_bytes,
                 forwarded_udp_receive_admitted_packets: receive_packets,
                 forwarded_udp_receive_admitted_bytes: receive_bytes,
+                forwarded_udp_local_send_errors: media.local_send_errors.load(Ordering::Relaxed),
                 host_udp_receive_errors: media.host_receive_errors.load(Ordering::Relaxed),
                 host_udp_receive_recoveries: media.host_receive_recoveries.load(Ordering::Relaxed),
                 media_stream_fallbacks: stream_queue_packets,
@@ -259,6 +278,8 @@ fn force_relay() -> bool {
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static TEST_RELAY: iroh::RelayMap;
+    pub(crate) static TEST_RELAY_WITH_IP: bool;
+    pub(crate) static TEST_HOST_RELAY_PROXY: url::Url;
     pub(crate) static TEST_DATAGRAM_SEND_BUFFER_BYTES: usize;
     pub(crate) static TEST_TRANSPORT_SAMPLE_INTERVAL: Duration;
     pub(crate) static TEST_HOST_RECEIVE_FAULT: Option<Arc<TestHostReceiveFault>>;
@@ -325,10 +346,14 @@ fn endpoint_builder() -> Builder {
     #[cfg(test)]
     let builder = match TEST_RELAY.try_with(Clone::clone) {
         Ok(map) => {
-            return builder
-                .clear_ip_transports()
+            let builder = builder
                 .clear_address_lookup()
-                .relay_mode(iroh::RelayMode::Custom(map))
+                .relay_mode(iroh::RelayMode::Custom(map));
+            return if TEST_RELAY_WITH_IP.try_with(|allow| *allow).unwrap_or(false) {
+                builder
+            } else {
+                builder.clear_ip_transports()
+            };
         }
         Err(_) => builder,
     };
@@ -500,7 +525,13 @@ impl HostEndpoint {
         media: SocketAddrV4,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
-        let ep = endpoint_builder()
+        let builder = endpoint_builder();
+        #[cfg(test)]
+        let builder = match TEST_HOST_RELAY_PROXY.try_with(Clone::clone) {
+            Ok(proxy) => builder.proxy_url(proxy),
+            Err(_) => builder,
+        };
+        let ep = builder
             .secret_key(SecretKey::from_bytes(&seed))
             .alpns(vec![ALPN.to_vec()])
             .bind()
@@ -537,6 +568,12 @@ impl HostEndpoint {
     #[cfg(test)]
     pub fn id(&self) -> String {
         self.ep.id().to_string()
+    }
+    #[cfg(test)]
+    pub async fn wait_for_relay(&self) -> Result<()> {
+        timeout(Duration::from_secs(12), self.ep.online())
+            .await
+            .map_err(|_| "test host did not register with its relay".into())
     }
     pub fn invite(&self, key: &str) -> Result<String> {
         Self::encode_invite(self.ep.addr(), key)
@@ -665,10 +702,10 @@ async fn run_host(
             };
             #[cfg(test)]
             crate::scenario_tests::rtp_trace::packet("sfu-in", peer, id, &packet[2..]);
-            media_counters.udp_receive.record(packet.len() - 2);
-            // Local SFU socket errors affect media only. The QUIC connection
-            // still carries the room WebSocket and text chat.
-            let _ = socket.send(&packet[2..]).await;
+            let payload = &packet[2..];
+            media_counters
+                .forward_to_local_udp(payload.len(), socket.send(payload))
+                .await;
         }
     }
     .await;
@@ -937,8 +974,10 @@ impl GuestEndpoint {
                         if let Some(addr)=senders.get(u16::from_be_bytes([frame[0],frame[1]])) {
                             #[cfg(test)]
                             crate::scenario_tests::rtp_trace::packet("guest-in", peer, addr.port(), &frame[2..]);
-                            media_counters.udp_receive.record(frame.len() - 2);
-                            let _=udp.send_to(&frame[2..],addr).await;
+                            let payload = &frame[2..];
+                            media_counters
+                                .forward_to_local_udp(payload.len(), udp.send_to(payload, addr))
+                                .await;
                         }
                     }
                 }
@@ -1407,6 +1446,7 @@ mod tests {
         assert_eq!(sample["media_stream_fallback_datagram_rejected_packets"], 0);
         assert_eq!(sample["host_udp_receive_errors"], 0);
         assert_eq!(sample["host_udp_receive_recoveries"], 0);
+        assert_eq!(sample["forwarded_udp_local_send_errors"], 0);
         assert_eq!(sample["forwarded_udp_receive_admitted_packets"], 1);
         assert_eq!(
             sample["forwarded_udp_receive_admitted_bytes"],
@@ -1424,6 +1464,37 @@ mod tests {
             sample["quic_datagram_send_buffer_free_bytes"]
         );
         assert_eq!(sample["quic_datagram_send_buffer_queued_payload_bytes"], 0);
+    }
+
+    #[tokio::test]
+    async fn local_udp_send_error_is_counted_without_losing_the_next_packet() {
+        let connected = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let unconnected = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = receiver.local_addr().unwrap();
+        connected.connect(address).await.unwrap();
+        let counters = MediaCounters::default();
+        // One byte beyond the 16-bit IPv4 UDP payload limit.
+        let large = vec![0; 65_508];
+
+        counters
+            .forward_to_local_udp(large.len(), connected.send(&large))
+            .await;
+        counters
+            .forward_to_local_udp(large.len(), unconnected.send_to(&large, address))
+            .await;
+        counters
+            .forward_to_local_udp(2, connected.send(b"ok"))
+            .await;
+
+        let mut packet = [0; 2];
+        let size = timeout(Duration::from_secs(2), receiver.recv(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&packet[..size], b"ok");
+        assert_eq!(counters.udp_receive.sample(), (3, 131_018));
+        assert_eq!(counters.local_send_errors.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

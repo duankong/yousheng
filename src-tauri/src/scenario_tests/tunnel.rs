@@ -10,6 +10,11 @@ use tokio::{
     time::timeout,
 };
 
+mod host_relay_stall;
+pub(super) use host_relay_stall::{
+    host_relay_outgoing_bytes, host_relay_stall_requested, stall_host_relay,
+};
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "opens real iroh endpoints and local TCP/UDP ports"]
 async fn authenticated_tunnel_carries_tcp_and_both_udp_sizes() -> Result<(), String> {
@@ -21,7 +26,12 @@ async fn authenticated_tunnel_carries_tcp_and_both_udp_sizes() -> Result<(), Str
 pub(super) async fn with_requested_relay<F: Future<Output = Result<(), String>>>(
     test: F,
 ) -> Result<(), String> {
+    let duration = host_relay_stall::requested_stall()?;
+    let observe = std::env::var("DUIPIN_TEST_HOST_RELAY_OBSERVE").as_deref() == Ok("1");
     if !local_relay_requested() {
+        if observe || duration.is_some() {
+            return Err("host relay observer and stall require DUIPIN_TEST_LOCAL_RELAY=1".into());
+        }
         return test.await;
     }
     use iroh_relay::server::{ClientRateLimit, RelayConfig, Server, ServerConfig};
@@ -48,12 +58,30 @@ pub(super) async fn with_requested_relay<F: Future<Output = Result<(), String>>>
     let url: iroh::RelayUrl = format!("http://{addr}")
         .parse()
         .map_err(|_| "invalid test relay address")?;
-    println!(
-        "local official iroh relay at {addr}; direct IP transports and address lookup disabled"
-    );
+    println!("local official iroh relay at {addr}; address lookup disabled");
     let result = crate::network::TEST_RELAY
-        .scope([url].into_iter().collect(), test)
+        .scope([url].into_iter().collect(), async {
+            if observe || duration.is_some() {
+                host_relay_stall::with_host_proxy(addr, duration, test).await
+            } else {
+                test.await
+            }
+        })
         .await;
+    if observe || duration.is_some() {
+        let metrics = &server.metrics().server;
+        println!(
+            "official relay accepted {} connections from {} endpoint identities",
+            metrics.accepts.get(),
+            metrics.unique_client_keys.get(),
+        );
+        if limited_relay_requested() {
+            println!(
+                "official relay read limiter engaged on {} endpoint streams",
+                metrics.conns_rx_ratelimited_total.get(),
+            );
+        }
+    }
     server.shutdown().await.map_err(|e| e.to_string())?;
     result
 }

@@ -31,6 +31,7 @@ pub(super) const BLOCK: usize = 480;
 
 const CAPTURE_QUEUE_BLOCKS: usize = 5;
 const CAPTURE_MAX_BACKLOG: Duration = Duration::from_millis(50);
+const CAPTURE_TIMESTAMP_TOLERANCE: Duration = Duration::from_millis(2);
 const REFERENCE_QUEUE_BLOCKS: usize = 8;
 
 const MUTE: u64 = 1;
@@ -246,11 +247,8 @@ fn sample_time(packet_start: Instant, index: usize, phase: u32, device_rate: u64
 fn capture_packet_start(
     callback_at: Instant,
     timestamp: cpal::InputStreamTimestamp,
-    packet_frames: usize,
-    device_rate: u64,
+    packet_duration: Duration,
 ) -> (Instant, bool) {
-    let packet_duration =
-        Duration::from_nanos((packet_frames as u64 * 1_000_000_000).div_ceil(device_rate));
     // WASAPI uses QPC time. A zero capture stamp can be left by a failed timestamp read.
     let reported_delay = if cfg!(windows) && timestamp.capture == cpal::StreamInstant::new(0, 0) {
         None
@@ -279,6 +277,106 @@ fn capture_ready_at(
     let baseline = lowest_device_delay.get_or_insert(delay);
     *baseline = (*baseline).min(delay);
     callback_at - (delay - *baseline)
+}
+
+struct CaptureInput {
+    channels: usize,
+    framer: Framer,
+    lowest_device_delay: Option<Duration>,
+    next_capture: Option<(cpal::StreamInstant, cpal::StreamInstant)>,
+}
+
+impl CaptureInput {
+    fn new(channels: usize, rate: u32) -> Self {
+        Self {
+            channels,
+            framer: Framer::new(rate),
+            lowest_device_delay: None,
+            next_capture: None,
+        }
+    }
+
+    fn packet<T: Copy>(
+        &mut self,
+        samples: &[T],
+        timestamp: cpal::InputStreamTimestamp,
+        callback_at: Instant,
+        input: &CaptureQueue,
+    ) where
+        f32: FromSample<T>,
+    {
+        let device_rate = u64::from(self.framer.rate);
+        let frames_in_packet = samples.chunks_exact(self.channels);
+        let packet_frames = frames_in_packet.len();
+        if packet_frames == 0 {
+            return;
+        }
+        let packet_duration =
+            Duration::from_nanos((packet_frames as u64 * 1_000_000_000).div_ceil(device_rate));
+        let (mut packet_start, measured_timing) =
+            capture_packet_start(callback_at, timestamp, packet_duration);
+        // Compare sample times on the device clock so callback scheduling can vary.
+        let mut next_capture = measured_timing
+            .then_some(timestamp.capture)
+            .and_then(|capture| capture.add(packet_duration))
+            .map(|expected| (expected, timestamp.callback));
+        let expected = self
+            .next_capture
+            .filter(|&(_, previous_callback)| timestamp.callback >= previous_callback)
+            .map(|(expected, _)| expected);
+        if let (Some(expected), Some(_)) = (expected, next_capture) {
+            if timestamp
+                .capture
+                .duration_since(&expected)
+                .is_some_and(|gap| gap > CAPTURE_TIMESTAMP_TOLERANCE)
+            {
+                self.framer.reset();
+            } else if expected
+                .duration_since(&timestamp.capture)
+                .is_some_and(|overlap| overlap > CAPTURE_TIMESTAMP_TOLERANCE)
+            {
+                // Use the previous packet's expected successor while the callback
+                // clock still supports it. The estimate cannot anchor future packets.
+                let projected = cpal::InputStreamTimestamp {
+                    capture: expected,
+                    ..timestamp
+                };
+                let (start, plausible) =
+                    capture_packet_start(callback_at, projected, packet_duration);
+                if plausible {
+                    packet_start = start;
+                }
+                next_capture = None;
+            }
+        }
+        self.next_capture = next_capture;
+
+        for (index, frame) in frames_in_packet.enumerate() {
+            let sum = frame
+                .iter()
+                .map(|sample| f32::from_sample(*sample))
+                .sum::<f32>();
+            self.framer.push(
+                sum / self.channels as f32,
+                |phase| sample_time(packet_start, index, phase, device_rate),
+                |samples, captured_at, last_phase| {
+                    let last_sample_at = sample_time(packet_start, index, last_phase, device_rate);
+                    input.push(CaptureBlock {
+                        samples: *samples,
+                        captured_at,
+                        ready_at: capture_ready_at(
+                            &mut self.lowest_device_delay,
+                            callback_at,
+                            measured_timing.then_some(last_sample_at),
+                        ),
+                        callback_at,
+                        #[cfg(test)]
+                        last_sample_at,
+                    });
+                },
+            );
+        }
+    }
 }
 
 const INPUT_READY: u8 = 1;
@@ -371,10 +469,7 @@ fn capture<T: SizedSample>(
 where
     f32: FromSample<T>,
 {
-    let channels = usize::from(config.channels);
-    let device_rate = u64::from(config.sample_rate.0);
-    let mut frames = Framer::new(config.sample_rate.0);
-    let mut lowest_device_delay = None;
+    let mut capture = CaptureInput::new(usize::from(config.channels), config.sample_rate.0);
     let mut priority = devices::CallbackPriority::default();
     let mut first = true;
     device.build_input_stream(
@@ -388,40 +483,7 @@ where
             if !state.active() {
                 return;
             }
-            let callback_at = Instant::now();
-            let frames_in_packet = samples.chunks_exact(channels);
-            let (packet_start, measured_timing) = capture_packet_start(
-                callback_at,
-                info.timestamp(),
-                frames_in_packet.len(),
-                device_rate,
-            );
-            for (index, frame) in frames_in_packet.enumerate() {
-                let sum = frame
-                    .iter()
-                    .map(|sample| f32::from_sample(*sample))
-                    .sum::<f32>();
-                frames.push(
-                    sum / channels as f32,
-                    |phase| sample_time(packet_start, index, phase, device_rate),
-                    |samples, captured_at, last_phase| {
-                        let last_sample_at =
-                            sample_time(packet_start, index, last_phase, device_rate);
-                        input.push(CaptureBlock {
-                            samples: *samples,
-                            captured_at,
-                            ready_at: capture_ready_at(
-                                &mut lowest_device_delay,
-                                callback_at,
-                                measured_timing.then_some(last_sample_at),
-                            ),
-                            callback_at,
-                            #[cfg(test)]
-                            last_sample_at,
-                        });
-                    },
-                );
-            }
+            capture.packet(samples, info.timestamp(), Instant::now(), &input);
         },
         err,
         None,
@@ -1260,7 +1322,7 @@ mod tests {
                 callback: device_callback,
                 capture,
             };
-            let (start, measured) = capture_packet_start(callback, timestamp, 882, 44_100);
+            let (start, measured) = capture_packet_start(callback, timestamp, duration);
             assert!(!measured);
             assert_eq!(callback.duration_since(start), duration);
             assert!(sample_time(start, 881, 0, 44_100) < callback);
@@ -1271,9 +1333,155 @@ mod tests {
             capture: device_callback.sub(reported).unwrap(),
         };
         assert_eq!(
-            capture_packet_start(callback, timestamp, 882, 44_100),
+            capture_packet_start(callback, timestamp, duration),
             (callback - reported, true)
         );
+    }
+
+    fn capture_timestamp(sample_ms: u32, callback_ms: u32) -> cpal::InputStreamTimestamp {
+        cpal::InputStreamTimestamp {
+            capture: cpal::StreamInstant::new(100, sample_ms * 1_000_000),
+            callback: cpal::StreamInstant::new(100, callback_ms * 1_000_000),
+        }
+    }
+
+    #[test]
+    fn capture_discards_partial_audio_across_a_sample_timestamp_gap() {
+        for (rate, first_fresh_sample) in [(48_000, 16_384), (44_100, 15_052)] {
+            let mut capture = CaptureInput::new(1, rate);
+            let queue = CaptureQueue::new();
+            let control = CaptureControl::default();
+            let start = control.started_at;
+            let time = |ms| start + Duration::from_millis(ms);
+            let half_block = (rate / 200) as usize;
+            let old = vec![0.25f32; half_block];
+            let fresh = vec![0.5f32; half_block];
+            let rest = vec![0.5f32; (rate / 100) as usize - half_block];
+
+            control.update(PTT_MODE, PTT_MODE, time(10));
+            capture.packet(&old, capture_timestamp(20, 35), time(35), &queue);
+            control.update(PTT_PRESSED, PTT_PRESSED, time(80));
+            capture.packet(&fresh, capture_timestamp(140, 155), time(155), &queue);
+            assert!(
+                queue.blocks.is_empty(),
+                "the old and fresh halves were joined"
+            );
+
+            capture.packet(&rest, capture_timestamp(145, 160), time(160), &queue);
+            let block = queue
+                .blocks
+                .pop()
+                .expect("the fresh halves should form a block");
+            assert_eq!(block.samples[0], first_fresh_sample);
+            assert_eq!(block.samples[1..], [16_384; BLOCK - 1]);
+            assert_eq!(control.blocked_prefix(&block, time(160)), 0);
+        }
+    }
+
+    #[test]
+    fn continuous_capture_keeps_partial_audio_across_late_callbacks() {
+        for rate in [44_100, 48_000] {
+            let mut capture = CaptureInput::new(1, rate);
+            let queue = CaptureQueue::new();
+            let start = Instant::now();
+            let time = |ms| start + Duration::from_millis(ms);
+            let first = (rate / 250) as usize;
+            let rest = (rate / 100) as usize - first;
+            capture.packet(
+                &vec![0.25f32; first],
+                capture_timestamp(20, 35),
+                time(35),
+                &queue,
+            );
+            capture.packet(
+                &vec![0.25f32; rest],
+                capture_timestamp(25, 95),
+                time(120),
+                &queue,
+            );
+
+            let block = queue
+                .blocks
+                .pop()
+                .expect("continuous audio should form a block");
+            assert_eq!(block.samples[1..], [8192; BLOCK - 1]);
+        }
+    }
+
+    #[test]
+    fn unreliable_capture_timing_preserves_continuous_audio() {
+        for unreliable in [capture_timestamp(38, 38), capture_timestamp(3, 38)] {
+            let mut capture = CaptureInput::new(1, RATE);
+            let queue = CaptureQueue::new();
+            let start = Instant::now();
+            let time = |ms| start + Duration::from_millis(ms);
+            capture.packet(&[0.25f32; 144], capture_timestamp(20, 35), time(35), &queue);
+            capture.packet(&[0.25f32; 144], unreliable, time(38), &queue);
+            capture.packet(&[0.25f32; 192], capture_timestamp(26, 41), time(41), &queue);
+
+            let block = queue
+                .blocks
+                .pop()
+                .expect("all three packets should form a block");
+            assert_eq!(block.samples, [8192; BLOCK]);
+        }
+    }
+
+    #[test]
+    fn backward_capture_stamp_uses_expected_sample_time_for_push_to_talk() {
+        for (callback_ms, blocked) in [(145, 0), (210, BLOCK)] {
+            let mut capture = CaptureInput::new(1, RATE);
+            let queue = CaptureQueue::new();
+            let control = CaptureControl::default();
+            let start = control.started_at;
+            let time = |ms| start + Duration::from_millis(ms);
+            control.update(PTT_MODE, PTT_MODE, time(110));
+            capture.packet(
+                &[0.25f32; BLOCK],
+                capture_timestamp(120, 135),
+                time(135),
+                &queue,
+            );
+            queue.blocks.pop().unwrap();
+
+            control.update(PTT_PRESSED, PTT_PRESSED, time(125));
+            capture.packet(
+                &[0.5f32; BLOCK],
+                capture_timestamp(1, callback_ms as u32),
+                time(callback_ms),
+                &queue,
+            );
+
+            let block = queue.blocks.pop().unwrap();
+            assert_eq!(block.captured_at, time(130));
+            assert_eq!(control.blocked_prefix(&block, time(callback_ms)), blocked);
+        }
+    }
+
+    #[test]
+    fn capture_uses_a_new_clock_epoch_when_the_callback_stamp_also_rewinds() {
+        let mut capture = CaptureInput::new(1, RATE);
+        let queue = CaptureQueue::new();
+        let start = Instant::now();
+        let time = |ms| start + Duration::from_millis(ms);
+        // The new timestamps are internally consistent, with a lower raw clock origin.
+        capture.packet(
+            &[0.25f32; BLOCK],
+            capture_timestamp(160, 200),
+            time(200),
+            &queue,
+        );
+        queue.blocks.pop().unwrap();
+        capture.packet(
+            &[0.5f32; BLOCK],
+            capture_timestamp(140, 190),
+            time(220),
+            &queue,
+        );
+
+        let block = queue.blocks.pop().unwrap();
+        assert_eq!(block.captured_at, time(170));
+        assert_eq!(block.samples, [16_384; BLOCK]);
     }
 
     #[tokio::test]

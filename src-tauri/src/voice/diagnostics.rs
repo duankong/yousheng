@@ -1,12 +1,15 @@
 use super::Mixer;
 use crate::diagnostics::{Diagnostics, Event};
+use futures_util::{Stream, StreamExt};
 use livekit::{
     prelude::{ConnectionState, Room},
+    rtc_engine::SessionStats,
     webrtc::stats::{InboundRtpStats, RtcStats},
 };
 use serde::Serialize;
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -28,8 +31,11 @@ pub(crate) enum VoiceEvent {
     Sample {
         call_id: u64,
         elapsed_ms: u64,
+        local_window_ms: u64,
         rtc: Option<RtcAudioStats>,
+        rtc_poll: Option<RtcPoll>,
         pcm: Option<PcmStats>,
+        pcm_window_ms: Option<u64>,
         capture: Option<CaptureStats>,
         playback: Option<PlaybackStats>,
     },
@@ -51,6 +57,21 @@ pub(crate) enum VoiceState {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub(crate) struct RtcPoll {
+    status: RtcPollStatus,
+    started_elapsed_ms: u64,
+    duration_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RtcPollStatus {
+    Success,
+    Error,
+    Timeout,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct RtcAudioStats {
     inbound_audio: Vec<InboundAudioStats>,
     inbound_audio_truncated: bool,
@@ -60,6 +81,7 @@ pub(crate) struct RtcAudioStats {
 #[derive(Clone, Debug, Serialize)]
 struct InboundAudioStats {
     stream_id: u64,
+    delta_window_ms: Option<f64>,
     packets_received_total: u64,
     packets_lost_total: i64,
     jitter_ms: Option<f64>,
@@ -76,6 +98,7 @@ struct InboundAudioStats {
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub(crate) struct PcmStats {
     pub(super) peak_track_queue_samples: usize,
+    pub(super) max_enqueue_lock_wait_us: u64,
     pub(super) trimmed_samples_total: u64,
     pub(super) expired_samples_total: u64,
     pub(super) unfilled_track_samples_total: u64,
@@ -349,6 +372,7 @@ pub(super) struct CallDiagnostics {
 struct CallState {
     ended: bool,
     connection_epoch: u64,
+    reconnecting: bool,
 }
 
 pub(super) struct ConnectingCall(Option<CallDiagnostics>);
@@ -384,7 +408,10 @@ impl CallDiagnostics {
         if !call.ended {
             match state {
                 VoiceState::Disconnected => call.ended = true,
-                VoiceState::Reconnecting | VoiceState::Reconnected => call.connection_epoch += 1,
+                VoiceState::Reconnecting | VoiceState::Reconnected => {
+                    call.connection_epoch += 1;
+                    call.reconnecting = matches!(state, VoiceState::Reconnecting);
+                }
                 _ => (),
             }
             self.diagnostics.record(Event::Voice(VoiceEvent::Status {
@@ -408,48 +435,122 @@ impl CallDiagnostics {
     ) {
         let mut interval = tokio::time::interval(SAMPLE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut tracker = RtcStatsTracker::default();
+        let ticks = futures_util::stream::poll_fn(move |cx| {
+            interval.poll_tick(cx).map(|_| Some(Instant::now()))
+        });
+        self.sample_with(
+            ticks,
+            || room.connection_state(),
+            || room.get_stats(),
+            || {
+                (
+                    mix.try_lock().ok().map(|mut mixer| mixer.sample_pcm()),
+                    capture.sample(),
+                    playback.sample(),
+                )
+            },
+        )
+        .await;
+    }
+
+    async fn sample_with<F, E>(
+        &self,
+        mut ticks: impl Stream<Item = Instant> + Unpin,
+        connection_state: impl Fn() -> ConnectionState,
+        mut get_stats: impl FnMut() -> F,
+        mut collect_local: impl FnMut() -> (
+            Option<PcmStats>,
+            Option<CaptureStats>,
+            Option<PlaybackStats>,
+        ),
+    ) where
+        F: Future<Output = Result<SessionStats, E>>,
+    {
+        let mut request = std::pin::pin!(None::<tokio::time::Timeout<F>>);
+        let mut request_started = Instant::now();
+        let mut completed = None;
+        let mut previous_local = None;
+        let mut pcm_window_started = None;
         let mut previous_epoch = 0;
+        let mut tracker = RtcStatsTracker::default();
         loop {
-            interval.tick().await;
-            let epoch = self.state.lock().unwrap().connection_epoch;
-            if epoch != previous_epoch {
-                tracker.streams.clear();
-                previous_epoch = epoch;
-            }
-            let report = match room.connection_state() {
-                ConnectionState::Disconnected => break,
-                ConnectionState::Reconnecting => None,
-                ConnectionState::Connected => {
-                    match tokio::time::timeout(SAMPLE_INTERVAL, room.get_stats()).await {
-                        Ok(Ok(stats)) if room.connection_state() == ConnectionState::Connected => {
-                            Some(stats)
-                        }
-                        _ => None,
+            let tick = tokio::select! {
+                biased;
+                report = async { request.as_mut().as_pin_mut().unwrap().await },
+                    if request.is_some() => {
+                    request.set(None);
+                    if connection_state() == ConnectionState::Connected {
+                        completed = Some((request_started, Instant::now(), report));
                     }
+                    continue;
                 }
+                tick = ticks.next() => tick,
             };
-            let rtc =
-                report.map(|stats| tracker.sample(&stats.publisher_stats, stats.subscriber_stats));
-            let pcm = mix.try_lock().ok().map(|mut mixer| mixer.sample_pcm());
+            let Some(now) = tick else {
+                break;
+            };
+
             let state = self.state.lock().unwrap();
-            if state.ended {
+            let connection = connection_state();
+            if state.ended || connection == ConnectionState::Disconnected {
                 break;
             }
-            let rtc = rtc.filter(|_| state.connection_epoch == epoch);
-            let capture = capture.sample();
-            let playback = playback.sample();
-            if rtc.is_none() {
+            let connected = connection == ConnectionState::Connected && !state.reconnecting;
+            if !connected || state.connection_epoch != previous_epoch {
+                // Allow only one RTC request and discard any result from an earlier connection.
+                request.set(None);
+                completed = None;
                 tracker.streams.clear();
+                previous_epoch = state.connection_epoch;
             }
-            self.diagnostics.record(Event::Voice(VoiceEvent::Sample {
-                call_id: self.call_id,
-                elapsed_ms: self.elapsed_ms(),
-                rtc,
-                pcm,
-                capture,
-                playback,
-            }));
+
+            let pcm_started = pcm_window_started.get_or_insert(now);
+            // The initial tick starts polling RTC and opens the first local window.
+            if let Some(window_started) = previous_local.replace(now) {
+                let (pcm, capture, playback) = collect_local();
+                let pcm_window_ms = pcm.as_ref().map(|_| {
+                    let started = std::mem::replace(pcm_started, now);
+                    now.duration_since(started).as_millis() as u64
+                });
+                let (rtc_poll, rtc) = match completed.take() {
+                    None => (None, None),
+                    Some((started, finished, result)) => {
+                        let (status, rtc) = match result {
+                            Ok(Ok(stats)) => (
+                                RtcPollStatus::Success,
+                                Some(
+                                    tracker.sample(&stats.publisher_stats, stats.subscriber_stats),
+                                ),
+                            ),
+                            Ok(Err(_)) => (RtcPollStatus::Error, None),
+                            Err(_) => (RtcPollStatus::Timeout, None),
+                        };
+                        let poll = RtcPoll {
+                            status,
+                            started_elapsed_ms: started.duration_since(self.started).as_millis()
+                                as u64,
+                            duration_ms: finished.duration_since(started).as_millis() as u64,
+                        };
+                        (Some(poll), rtc)
+                    }
+                };
+                self.diagnostics.record(Event::Voice(VoiceEvent::Sample {
+                    call_id: self.call_id,
+                    elapsed_ms: now.duration_since(self.started).as_millis() as u64,
+                    local_window_ms: now.duration_since(window_started).as_millis() as u64,
+                    rtc,
+                    rtc_poll,
+                    pcm,
+                    pcm_window_ms,
+                    capture,
+                    playback,
+                }));
+            }
+
+            if connected && request.is_none() {
+                request_started = Instant::now();
+                request.set(Some(tokio::time::timeout(SAMPLE_INTERVAL, get_stats())));
+            }
         }
     }
 }
@@ -462,6 +563,7 @@ struct RtcStatsTracker {
 
 struct StreamSnapshot {
     stream_id: u64,
+    timestamp_us: i64,
     packets_received: u64,
     emitted: u64,
     delay: f64,
@@ -478,6 +580,7 @@ impl StreamSnapshot {
     fn from_stats(stats: &InboundRtpStats) -> Self {
         Self {
             stream_id: 0,
+            timestamp_us: stats.rtc.timestamp,
             packets_received: stats.received.packets_received,
             emitted: stats.inbound.jitter_buffer_emitted_count,
             delay: stats.inbound.jitter_buffer_delay,
@@ -492,7 +595,8 @@ impl StreamSnapshot {
     }
 
     fn continues(&self, previous: &Self) -> bool {
-        self.packets_received >= previous.packets_received
+        self.timestamp_us >= previous.timestamp_us
+            && self.packets_received >= previous.packets_received
             && self.emitted >= previous.emitted
             && self.delay >= previous.delay
             && self.target_delay >= previous.target_delay
@@ -534,8 +638,15 @@ impl RtcStatsTracker {
                         .then(|| (delay(&current) - delay(prior)) / emitted as f64)
                         .and_then(seconds_to_ms)
                 };
+                let delta_window_ms = prior
+                    .as_ref()
+                    .filter(|prior| prior.timestamp_us > 0)
+                    .map(|prior| current.timestamp_us - prior.timestamp_us)
+                    .filter(|delta| *delta > 0)
+                    .map(|delta| delta as f64 / 1000.0);
                 let report = InboundAudioStats {
                     stream_id: current.stream_id,
+                    delta_window_ms,
                     packets_received_total: current.packets_received,
                     packets_lost_total: stats.received.packets_lost,
                     jitter_ms: seconds_to_ms(stats.received.jitter),
@@ -577,6 +688,228 @@ fn seconds_to_ms(seconds: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn samples(diagnostics: &Diagnostics) -> Vec<serde_json::Value> {
+        let directory = tempfile::tempdir().unwrap();
+        let path = diagnostics.export(directory.path()).unwrap();
+        let document: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        document["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["category"] == "voice" && event["data"]["kind"] == "sample")
+            .map(|event| event["data"].clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn drains_local_windows_while_rtc_is_pending() {
+        let diagnostics = Diagnostics::default();
+        let call = ConnectingCall::begin(&diagnostics).finish();
+        let capture = CaptureTiming::default();
+        let (tick, mut ticks) = tokio::sync::mpsc::unbounded_channel();
+        let ticks = futures_util::stream::poll_fn(move |cx| ticks.poll_recv(cx));
+        let (finish_stats, stats) = tokio::sync::oneshot::channel();
+        let mut stats = Some(stats);
+        let mut sampler = Box::pin(call.sample_with(
+            ticks,
+            || ConnectionState::Connected,
+            || {
+                let result = stats.take();
+                async move {
+                    match result {
+                        Some(result) => result.await.unwrap(),
+                        None => std::future::pending::<Result<SessionStats, ()>>().await,
+                    }
+                }
+            },
+            || (None, capture.sample(), None),
+        ));
+        let start = Instant::now();
+        tick.send(start).unwrap();
+        assert!(futures_util::poll!(&mut sampler).is_pending());
+
+        capture.record(Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        tick.send(start + SAMPLE_INTERVAL).unwrap();
+        assert!(futures_util::poll!(&mut sampler).is_pending());
+        let local = samples(&diagnostics);
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0]["capture"]["submitted_frames"], 1);
+        assert!(local[0]["rtc"].is_null());
+
+        finish_stats
+            .send(Ok(report_at(10, 100, 2.0, 1_000_000)))
+            .unwrap();
+        tick.send(start + 2 * SAMPLE_INTERVAL).unwrap();
+        assert!(futures_util::poll!(&mut sampler).is_pending());
+        let local = samples(&diagnostics);
+        assert_eq!(local.len(), 2);
+        assert!(local[1]["capture"].is_null());
+        assert_eq!(
+            local[1]["rtc"]["inbound_audio"][0]["packets_received_total"],
+            10
+        );
+    }
+
+    #[tokio::test]
+    async fn pcm_window_covers_skipped_drains() {
+        let diagnostics = Diagnostics::default();
+        let call = ConnectingCall::begin(&diagnostics).finish();
+        let (tick, mut ticks) = tokio::sync::mpsc::unbounded_channel();
+        let ticks = futures_util::stream::poll_fn(move |cx| ticks.poll_recv(cx));
+        let pcm_ready = std::cell::Cell::new(false);
+        let mut sampler = Box::pin(call.sample_with(
+            ticks,
+            || ConnectionState::Connected,
+            std::future::pending::<Result<SessionStats, ()>>,
+            || (pcm_ready.get().then(PcmStats::default), None, None),
+        ));
+        let start = Instant::now();
+        for (index, ready) in (0..).zip([false, false, true, false, true]) {
+            pcm_ready.set(ready);
+            tick.send(start + index * SAMPLE_INTERVAL).unwrap();
+            assert!(futures_util::poll!(&mut sampler).is_pending());
+        }
+
+        let local = samples(&diagnostics);
+        let pcm_windows: Vec<_> = local
+            .iter()
+            .map(|sample| sample["pcm_window_ms"].clone())
+            .collect();
+        assert_eq!(
+            pcm_windows,
+            [
+                serde_json::Value::Null,
+                4000.into(),
+                serde_json::Value::Null,
+                4000.into()
+            ]
+        );
+        assert!(local.iter().all(|sample| sample["local_window_ms"] == 2000));
+    }
+
+    #[tokio::test]
+    async fn rtc_keeps_the_last_good_baseline_after_error_and_timeout() {
+        let diagnostics = Diagnostics::default();
+        let call = ConnectingCall::begin(&diagnostics).finish();
+        let (tick, mut ticks) = tokio::sync::mpsc::unbounded_channel();
+        let ticks = futures_util::stream::poll_fn(move |cx| ticks.poll_recv(cx));
+        let mut results = [
+            Some(Ok(report_at(10, 100, 2.0, 1_000_000))),
+            Some(Err(())),
+            None,
+            Some(Ok(report_at(30, 300, 8.0, 7_000_000))),
+        ]
+        .into_iter();
+        let mut sampler = Box::pin(call.sample_with(
+            ticks,
+            || ConnectionState::Connected,
+            || {
+                let result = results.next().flatten();
+                async move {
+                    match result {
+                        Some(result) => result,
+                        None => std::future::pending().await,
+                    }
+                }
+            },
+            || (None, None, None),
+        ));
+
+        let start = Instant::now();
+        tick.send(start).unwrap();
+        assert!(futures_util::poll!(&mut sampler).is_pending());
+        for index in 1..=4 {
+            if index == 3 {
+                tokio::time::sleep(SAMPLE_INTERVAL).await;
+            }
+            tick.send(start + index * SAMPLE_INTERVAL).unwrap();
+            assert!(futures_util::poll!(&mut sampler).is_pending());
+        }
+
+        let local = samples(&diagnostics);
+        assert_eq!(local.len(), 4);
+        assert_eq!(local[0]["rtc_poll"]["status"], "success");
+        assert_eq!(local[1]["rtc_poll"]["status"], "error");
+        assert!(local[1]["rtc"].is_null());
+        assert_eq!(local[2]["rtc_poll"]["status"], "timeout");
+        assert!(local[2]["rtc"].is_null());
+        assert_eq!(local[3]["rtc_poll"]["status"], "success");
+        assert_eq!(
+            local[3]["rtc"]["inbound_audio"][0]["stream_id"],
+            local[0]["rtc"]["inbound_audio"][0]["stream_id"]
+        );
+        assert_eq!(
+            local[3]["rtc"]["inbound_audio"][0]["delta_window_ms"],
+            6000.0
+        );
+        assert_eq!(
+            local[3]["rtc"]["inbound_audio"][0]["jitter_buffer_residence_ms"],
+            30.0
+        );
+    }
+
+    #[tokio::test]
+    async fn rtc_discards_old_requests_on_reconnect_and_disconnect() {
+        let diagnostics = Diagnostics::default();
+        let call = ConnectingCall::begin(&diagnostics).finish();
+        let (tick, mut ticks) = tokio::sync::mpsc::unbounded_channel();
+        let ticks = futures_util::stream::poll_fn(move |cx| ticks.poll_recv(cx));
+        let (complete_old, old) = tokio::sync::oneshot::channel::<Result<SessionStats, ()>>();
+        let (complete_final, final_report) = tokio::sync::oneshot::channel();
+        let (first, initial) = tokio::sync::oneshot::channel();
+        let (complete_new, new) = tokio::sync::oneshot::channel();
+        first.send(Ok(report_at(10, 100, 2.0, 1_000_000))).unwrap();
+        let mut results = [initial, old, new, final_report].into_iter();
+        let mut sampler = Box::pin(call.sample_with(
+            ticks,
+            || ConnectionState::Connected,
+            || {
+                let result = results.next().unwrap();
+                async move { result.await.unwrap() }
+            },
+            || (None, None, None),
+        ));
+
+        let start = Instant::now();
+        tick.send(start).unwrap();
+        tick.send(start + SAMPLE_INTERVAL).unwrap();
+        assert!(futures_util::poll!(&mut sampler).is_pending());
+        call.status(VoiceState::Reconnecting);
+        call.status(VoiceState::Reconnected);
+        complete_old
+            .send(Ok(report_at(20, 200, 4.0, 3_000_000)))
+            .unwrap();
+        tick.send(start + 2 * SAMPLE_INTERVAL).unwrap();
+        assert!(futures_util::poll!(&mut sampler).is_pending());
+
+        complete_new
+            .send(Ok(report_at(30, 300, 6.0, 5_000_000)))
+            .unwrap();
+        tick.send(start + 3 * SAMPLE_INTERVAL).unwrap();
+        assert!(futures_util::poll!(&mut sampler).is_pending());
+        call.status(VoiceState::Disconnected);
+        complete_final
+            .send(Ok(report_at(40, 400, 8.0, 7_000_000)))
+            .unwrap();
+        tick.send(start + 4 * SAMPLE_INTERVAL).unwrap();
+        assert!(futures_util::poll!(&mut sampler).is_ready());
+
+        let local = samples(&diagnostics);
+        assert_eq!(local.len(), 3);
+        assert!(local[1]["rtc"].is_null());
+        assert!(local[1]["rtc_poll"].is_null());
+        assert_ne!(
+            local[2]["rtc"]["inbound_audio"][0]["stream_id"],
+            local[0]["rtc"]["inbound_audio"][0]["stream_id"]
+        );
+        assert_eq!(
+            local[2]["rtc"]["inbound_audio"][0]["packets_received_total"],
+            30
+        );
+        assert!(local[2]["rtc"]["inbound_audio"][0]["delta_window_ms"].is_null());
+    }
 
     #[test]
     fn reports_playback_callback_metrics_per_sampling_window() {
@@ -689,6 +1022,18 @@ mod tests {
         .unwrap()
     }
 
+    fn report_at(packets: u64, emitted: u64, delay: f64, timestamp: i64) -> SessionStats {
+        let mut stat = inbound(123, packets, emitted, delay);
+        let RtcStats::InboundRtp(inbound) = &mut stat else {
+            unreachable!()
+        };
+        inbound.rtc.timestamp = timestamp;
+        SessionStats {
+            publisher_stats: vec![],
+            subscriber_stats: vec![stat],
+        }
+    }
+
     #[test]
     fn exports_allowlisted_statistics_and_interval_jitter_buffer_residence() {
         let mut tracker = RtcStatsTracker::default();
@@ -703,6 +1048,7 @@ mod tests {
             serde_json::to_value(stream).unwrap(),
             serde_json::json!({
                 "stream_id": 1,
+                "delta_window_ms": null,
                 "packets_received_total": 30,
                 "packets_lost_total": -1,
                 "jitter_ms": 5.0,

@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 
-const CAPACITY: usize = 80_000;
+const CAPACITY: usize = 200_000;
 static TRACE: OnceLock<Mutex<Trace>> = OnceLock::new();
 
 enum Event {
@@ -151,8 +151,11 @@ impl TraceFile {
     }
 }
 
-pub(super) fn verify_sfu_uplink(start: Instant, end: Instant) -> Result<(), String> {
-    const MAX_SRTP_KBPS: f64 = 800.;
+pub(super) fn report_sfu_uplink(
+    start: Instant,
+    end: Instant,
+    max_kbps: Option<f64>,
+) -> Result<(), String> {
     if explicitly_disabled() {
         println!("SRTP uplink budget check skipped because the RTP trace is disabled");
         return Ok(());
@@ -178,11 +181,11 @@ pub(super) fn verify_sfu_uplink(start: Instant, end: Instant) -> Result<(), Stri
     let seconds = (end - start).as_secs_f64();
     let kbps = 8. * bytes as f64 / (seconds * 1000.);
     println!(
-        "host relay uplink at the SFU proxy: {kbps:.1} kb/s SRTP, {packets} packets, {bytes} bytes over {seconds:.1} s (budget {MAX_SRTP_KBPS:.0} kb/s)"
+        "host uplink at the SFU proxy: {kbps:.1} kb/s SRTP, {packets} packets, {bytes} bytes over {seconds:.1} s"
     );
-    if kbps > MAX_SRTP_KBPS {
+    if let Some(max_kbps) = max_kbps.filter(|&budget| kbps > budget) {
         return Err(format!(
-            "host relay SRTP uplink exceeded budget ({kbps:.1} > {MAX_SRTP_KBPS:.0} kb/s)"
+            "host relay SRTP uplink exceeded budget ({kbps:.1} > {max_kbps:.0} kb/s)"
         ));
     }
     Ok(())
@@ -230,7 +233,11 @@ fn explicitly_disabled() -> bool {
 }
 
 pub(super) fn phase(stage: &'static str, player: usize) {
-    record(Instant::now(), stage, Event::Phase { player });
+    phase_at(stage, player, Instant::now());
+}
+
+pub(super) fn phase_at(stage: &'static str, player: usize, at: Instant) {
+    record(at, stage, Event::Phase { player });
 }
 
 pub(super) fn rtc(sender: usize, receiver: usize, stats: InboundRtpStats) {

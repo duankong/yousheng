@@ -129,6 +129,7 @@ struct VoiceTrack {
 }
 
 struct PcmBatch {
+    ready_at: Instant,
     enqueued_at: Instant,
     samples: usize,
 }
@@ -137,7 +138,7 @@ impl VoiceTrack {
     fn expired_samples(&self, cutoff: Instant) -> usize {
         self.batches
             .iter()
-            .take_while(|batch| batch.enqueued_at < cutoff)
+            .take_while(|batch| batch.ready_at < cutoff)
             .map(|batch| batch.samples)
             .sum()
     }
@@ -235,7 +236,13 @@ impl Mixer {
         }
     }
 
-    fn push_remote_pcm(&mut self, sid: &TrackSid, samples: &[i16], enqueued_at: Instant) -> bool {
+    fn push_remote_pcm(
+        &mut self,
+        sid: &TrackSid,
+        samples: &[i16],
+        ready_at: Instant,
+        enqueued_at: Instant,
+    ) -> bool {
         let limit = self.pcm_queue_capacity();
         let Some(track) = self.tracks.get_mut(sid) else {
             return false;
@@ -248,9 +255,13 @@ impl Mixer {
         track.samples.extend(samples.iter().copied());
         if !samples.is_empty() {
             track.batches.push_back(PcmBatch {
+                ready_at,
                 enqueued_at,
                 samples: samples.len(),
             });
+            let wait_us = enqueued_at.duration_since(ready_at).as_micros() as u64;
+            self.pcm_stats.max_enqueue_lock_wait_us =
+                self.pcm_stats.max_enqueue_lock_wait_us.max(wait_us);
         }
         self.pcm_stats.trimmed_samples_total += (skipped_input + stale) as u64;
         self.pcm_stats.peak_track_queue_samples = self
@@ -271,6 +282,7 @@ impl Mixer {
         sample.peak_track_queue_samples = sample.peak_track_queue_samples.max(depth);
         sample.enqueue_to_mix = self.pcm_residence.sample();
         self.pcm_stats.peak_track_queue_samples = depth;
+        self.pcm_stats.max_enqueue_lock_wait_us = 0;
         sample
     }
 
@@ -1087,6 +1099,10 @@ impl VoiceEngine {
 mod tests {
     use super::*;
 
+    fn push_pcm(mix: &mut Mixer, sid: &TrackSid, samples: &[i16], at: Instant) {
+        assert!(mix.push_remote_pcm(sid, samples, at, at));
+    }
+
     #[test]
     fn speaker_preview_requires_the_requested_output_and_live_gain() {
         let mut settings = AudioSettings {
@@ -1177,7 +1193,7 @@ mod tests {
                 _pump: Task(tokio::spawn(std::future::pending())),
             },
         );
-        mix.push_remote_pcm(&sid, samples.make_contiguous(), Instant::now());
+        push_pcm(mix, &sid, samples.make_contiguous(), Instant::now());
         sid
     }
 
@@ -1201,8 +1217,8 @@ mod tests {
     async fn playout_discards_stale_pcm_before_reaching_the_speaker() {
         let mut mix = Mixer::default();
         let sid = add_track(&mut mix, "one", VecDeque::new());
-        mix.push_remote_pcm(&sid, &[2048; 2880], Instant::now());
-        mix.push_remote_pcm(&sid, &[4096; 1920], Instant::now());
+        push_pcm(&mut mix, &sid, &[2048; 2880], Instant::now());
+        push_pcm(&mut mix, &sid, &[4096; 1920], Instant::now());
         let mix = Mutex::new(mix);
         assert_eq!(played_sample(&mix, 1.0), 0.125);
         let mut mix = mix.lock().unwrap();
@@ -1219,10 +1235,10 @@ mod tests {
         let paused = add_track(&mut mix, "paused", VecDeque::new());
         let steady = add_track(&mut mix, "steady", VecDeque::new());
         let start = Instant::now();
-        mix.push_remote_pcm(&paused, &[2048; BLOCK], start);
+        push_pcm(&mut mix, &paused, &[2048; BLOCK], start);
         let resumed = start + Duration::from_millis(400);
-        mix.push_remote_pcm(&paused, &[4096; BLOCK], resumed);
-        mix.push_remote_pcm(&steady, &[8192; BLOCK], resumed);
+        push_pcm(&mut mix, &paused, &[4096; BLOCK], resumed);
+        push_pcm(&mut mix, &steady, &[8192; BLOCK], resumed);
 
         let mut output = [0.0; BLOCK];
         mix.mix_block(&mut output, false, Some(BLOCK), resumed);
@@ -1234,13 +1250,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn playout_expires_pcm_that_waited_before_enqueue() {
+        let mut mixer = Mixer::default();
+        let sid = add_track(&mut mixer, "one", VecDeque::new());
+        let mix = Mutex::new(mixer);
+        // Model the clock at which the pump dequeued the frame, before the
+        // mixer lock became available. Avoid sleeping on a real callback clock.
+        let waiting_since = Instant::now() - Duration::from_millis(100);
+        assert!(queue_decoded_pcm(&mix, &sid, &[2048; BLOCK], waiting_since));
+        assert!(queue_decoded_pcm(
+            &mix,
+            &sid,
+            &[4096; BLOCK],
+            Instant::now()
+        ));
+        let mut mix = mix.lock().unwrap();
+        let mut output = [0.0; BLOCK];
+        mix.mix_block(&mut output, false, Some(BLOCK), Instant::now());
+        assert!(output.iter().all(|&sample| sample == 4096.0));
+        let pcm = mix.sample_pcm();
+        assert_eq!(pcm.expired_samples_total, BLOCK as u64);
+        assert!(pcm.max_enqueue_lock_wait_us >= 100_000);
+        assert_eq!(mix.sample_pcm().max_enqueue_lock_wait_us, 0);
+    }
+
+    #[tokio::test]
     async fn playout_age_budget_accounts_for_a_long_device_callback() {
         let mut mix = Mixer::default();
         let sid = add_track(&mut mix, "one", VecDeque::new());
         let start = Instant::now();
         let demand = 12 * BLOCK;
         let mut output = [0.0; BLOCK];
-        mix.push_remote_pcm(&sid, &[4096; BLOCK], start);
+        push_pcm(&mut mix, &sid, &[4096; BLOCK], start);
         mix.mix_block(
             &mut output,
             false,
@@ -1255,8 +1296,8 @@ mod tests {
     async fn pcm_residence_counts_only_source_samples_mixed_in_the_window() {
         let mut mixer = Mixer::default();
         let sid = add_track(&mut mixer, "one", VecDeque::new());
-        mixer.push_remote_pcm(&sid, &[2048; 2000], Instant::now());
-        mixer.push_remote_pcm(&sid, &[4096; 1000], Instant::now());
+        push_pcm(&mut mixer, &sid, &[2048; 2000], Instant::now());
+        push_pcm(&mut mixer, &sid, &[4096; 1000], Instant::now());
         let mix = Mutex::new(mixer);
         let mut playback = audio::Playback::new(48_000);
         let mut output = [0.0; 1000];
@@ -1280,7 +1321,7 @@ mod tests {
         assert_eq!(next["enqueue_to_mix"]["mixed_source_samples"], 220);
 
         let mut mixer = mix.lock().unwrap();
-        mixer.push_remote_pcm(&sid, &[8192; 480], Instant::now());
+        push_pcm(&mut mixer, &sid, &[8192; 480], Instant::now());
         mixer.tracks.remove(&sid);
         drop(mixer);
         playback.render(0..480, 1.0, &mix, |_, _| {});
@@ -1294,9 +1335,14 @@ mod tests {
         let first = add_track(&mut mix, "first", VecDeque::new());
         let second = add_track(&mut mix, "second", VecDeque::new());
         let start = Instant::now();
-        mix.push_remote_pcm(&first, &[2048; 3], start);
-        mix.push_remote_pcm(&first, &[], start);
-        mix.push_remote_pcm(&second, &[4096; 150], start + Duration::from_millis(8));
+        push_pcm(&mut mix, &first, &[2048; 3], start);
+        push_pcm(&mut mix, &first, &[], start);
+        push_pcm(
+            &mut mix,
+            &second,
+            &[4096; 150],
+            start + Duration::from_millis(8),
+        );
 
         mix.mix_block(
             &mut [0.0; 100],
@@ -1339,16 +1385,19 @@ mod tests {
         let sid = add_track(&mut mix.lock().unwrap(), "one", VecDeque::new());
         let mut playback = audio::Playback::new(44_100);
         playback.render(0..2205, 1.0, &mix, |_, _| {});
-        mix.lock()
-            .unwrap()
-            .push_remote_pcm(&sid, &[4096; 2400], Instant::now());
+        push_pcm(
+            &mut mix.lock().unwrap(),
+            &sid,
+            &[4096; 2400],
+            Instant::now(),
+        );
         let mut played = 0.0;
         playback.render(0..2205, 1.0, &mix, |_, sample| played = sample);
         assert_eq!(played, 0.125);
 
         let mut mixer = mix.lock().unwrap();
-        mixer.push_remote_pcm(&sid, &[4096; 480], Instant::now());
-        mixer.push_remote_pcm(&sid, &[8192; 1920], Instant::now());
+        push_pcm(&mut mixer, &sid, &[4096; 480], Instant::now());
+        push_pcm(&mut mixer, &sid, &[8192; 1920], Instant::now());
         drop(mixer);
         assert_eq!(played_sample(&mix, 1.0), 0.25);
     }
@@ -1362,9 +1411,12 @@ mod tests {
 
         let levels = [2048, 4096, 6144, 8192, 10240];
         for level in levels {
-            mix.lock()
-                .unwrap()
-                .push_remote_pcm(&sid, &[level; BLOCK], Instant::now());
+            push_pcm(
+                &mut mix.lock().unwrap(),
+                &sid,
+                &[level; BLOCK],
+                Instant::now(),
+            );
         }
 
         let mut played = [0.0; 2205];
@@ -1477,9 +1529,9 @@ fn attach_remote_track(mix: &Arc<Mutex<Mixer>>, track: RemoteAudioTrack, player:
     let gain = mix.gain(&player);
     let pump = Task(tokio::spawn(async move {
         while let Some(frame) = stream.next().await {
+            let ready_at = Instant::now();
             let Some(mix) = weak.upgrade() else { break };
-            let mut mixer = mix.lock().unwrap();
-            if !mixer.push_remote_pcm(&key, &frame.data, Instant::now()) {
+            if !queue_decoded_pcm(&mix, &key, &frame.data, ready_at) {
                 break;
             }
         }
@@ -1494,6 +1546,16 @@ fn attach_remote_track(mix: &Arc<Mutex<Mixer>>, track: RemoteAudioTrack, player:
             _pump: pump,
         },
     );
+}
+
+fn queue_decoded_pcm(
+    mix: &Mutex<Mixer>,
+    sid: &TrackSid,
+    samples: &[i16],
+    ready_at: Instant,
+) -> bool {
+    let mut mix = mix.lock().unwrap();
+    mix.push_remote_pcm(sid, samples, ready_at, Instant::now())
 }
 
 async fn room_events(
