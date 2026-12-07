@@ -23,11 +23,12 @@ use livekit::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     net::SocketAddrV4,
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::Duration,
@@ -260,9 +261,80 @@ const INJECTED_PAUSE: Duration = Duration::from_millis(60);
 type MarkerTimes = [OnceLock<Instant>; MARKER_COUNT];
 type FaultWindow = (Instant, Instant);
 
+tokio::task_local! {
+    pub(crate) static TEST_NARROW_AUDIO: bool;
+}
+
+const LOSS_PACKETS_PER_TRACK: u8 = 3;
+static SFU_AUDIO_LOSS: OnceLock<Mutex<SfuAudioLoss>> = OnceLock::new();
+
+struct SfuAudioLoss {
+    starts_at: Instant,
+    payload_type: u8,
+    dropped: HashMap<(iroh::EndpointId, u16, u32), u8>,
+}
+
+impl SfuAudioLoss {
+    fn drop_packet(&mut self, at: Instant, peer: iroh::EndpointId, flow: u16, data: &[u8]) -> bool {
+        if !(self.starts_at..self.starts_at + Duration::from_secs(1)).contains(&at)
+            || data.len() < 12
+            || data[0] >> 6 != 2
+            || data[1] & 0x7f != self.payload_type
+        {
+            return false;
+        }
+        let ssrc = u32::from_be_bytes(data[8..12].try_into().unwrap());
+        let count = self.dropped.entry((peer, flow, ssrc)).or_default();
+        if *count == LOSS_PACKETS_PER_TRACK {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
+pub(crate) fn lose_sfu_audio(peer: iroh::EndpointId, flow: u16, data: &[u8]) -> bool {
+    SFU_AUDIO_LOSS.get().is_some_and(|loss| {
+        loss.lock()
+            .unwrap()
+            .drop_packet(Instant::now(), peer, flow, data)
+    })
+}
+
+#[test]
+fn media_burst_drops_exactly_three_audio_packets_per_receiver_track() {
+    let now = Instant::now();
+    let start = now + Duration::from_millis(100);
+    let mut loss = SfuAudioLoss {
+        starts_at: start,
+        payload_type: 63,
+        dropped: HashMap::new(),
+    };
+    let first = iroh::SecretKey::from_bytes(&[42; 32]).public();
+    let second = iroh::SecretKey::from_bytes(&[43; 32]).public();
+    let mut packet = [0; 24];
+    packet[0] = 0x80;
+    packet[1] = 63;
+    assert!(!loss.drop_packet(now, first, 0, &packet));
+    for pt in [0, 111, 200] {
+        packet[1] = pt;
+        assert!(!loss.drop_packet(start, first, 0, &packet));
+    }
+    packet[1] = 63 | 0x80;
+    for index in 0..4 {
+        packet[3] = index;
+        let time = start + Duration::from_millis(20 * u64::from(index));
+        assert_eq!(loss.drop_packet(time, first, 0, &packet), index < 3);
+        assert_eq!(loss.drop_packet(time, second, 0, &packet), index < 3);
+    }
+    assert!(!loss.drop_packet(start + Duration::from_secs(1), first, 1, &packet));
+    assert_eq!(loss.dropped.values().sum::<u8>(), 6);
+}
+
 #[derive(Default)]
 struct AudioProbe {
     start: OnceLock<Instant>,
+    warmup_start: Option<Instant>,
     players: usize,
     active_talkers: usize,
     long_run: bool,
@@ -296,13 +368,64 @@ impl AudioProbe {
     }
 
     fn schedule(&self) -> Instant {
-        *self
-            .start
-            .get_or_init(|| Instant::now() + Duration::from_millis(350))
+        *self.start.get_or_init(|| {
+            let sinks_ready_at = Instant::now() + Duration::from_millis(350);
+            match self.warmup_start {
+                Some(warmup_start) => {
+                    let rotation_ms = self.marker_slot_ms() * self.players as u64;
+                    let elapsed_ms = sinks_ready_at.saturating_duration_since(warmup_start);
+                    let rotations = elapsed_ms
+                        .as_nanos()
+                        .div_ceil(u128::from(rotation_ms) * 1_000_000);
+                    warmup_start + Duration::from_millis(rotations as u64 * rotation_ms)
+                }
+                None => sinks_ready_at,
+            }
+        })
     }
 
     fn deadline(&self) -> Instant {
         self.schedule() + Duration::from_millis(self.observation_ms())
+    }
+
+    fn sender_is_active(&self, sender: usize, lead: usize) -> bool {
+        // The lead enters the active group and takes the opening marker.
+        (lead + self.players - sender) % self.players < self.active_talkers
+    }
+
+    fn warmup_lead(&self, tick: Instant) -> usize {
+        let elapsed = self.warmup_start.map_or(Duration::ZERO, |start| {
+            tick.saturating_duration_since(start)
+        });
+        (elapsed.as_millis() / u128::from(self.marker_slot_ms())) as usize % self.players
+    }
+}
+
+#[test]
+fn reduced_activity_preserves_openings_at_every_rotation_boundary() {
+    let start = Instant::now();
+    let tick = |slot| start + Duration::from_millis(slot * 640);
+    for active_talkers in [1, 2] {
+        let probe = AudioProbe {
+            warmup_start: Some(start),
+            players: 5,
+            active_talkers,
+            long_run: true,
+            ..Default::default()
+        };
+        let leaders_at_each_slot = [0, 1, 2, 3, 4, 0];
+        for (slot, lead) in leaders_at_each_slot.into_iter().enumerate() {
+            assert_eq!(probe.warmup_lead(tick(slot as u64)), lead);
+            assert_eq!(
+                (0..5)
+                    .filter(|&sender| probe.sender_is_active(sender, lead))
+                    .count(),
+                active_talkers
+            );
+            assert!(probe.sender_is_active(lead, lead));
+            assert!(!probe.sender_is_active(lead, (lead + 4) % 5));
+        }
+        assert_eq!((probe.schedule() - start).as_millis() % 3_200, 0);
     }
 }
 
@@ -373,6 +496,7 @@ async fn feed_probe(
     let mut pause_sender = probe.pause_sender && sender == 1;
     let mut next = Instant::now();
     let mut previous_frame = next;
+    let mut warmup_input_recorded = false;
     rtp_trace::phase("pcm-feeding", sender);
     loop {
         thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -411,32 +535,41 @@ async fn feed_probe(
             let gap_us = now.duration_since(previous_frame).as_micros() as u64;
             probe.max_input_gap_us[sender].fetch_max(gap_us, Ordering::Relaxed);
         }
-        let mut samples = &regular;
-        if let Some(elapsed) = probe
+        let elapsed = probe
             .start
             .get()
-            .and_then(|start| tick.checked_duration_since(*start))
-        {
+            .and_then(|start| tick.checked_duration_since(*start));
+        let samples = if let Some(elapsed) = elapsed {
             let elapsed_ms = elapsed.as_millis() as u64;
             let slot = (elapsed_ms / marker_slot_ms) as usize;
             let lead = slot % probe.players;
             let number = slot / probe.players;
-            let marker_start = if probe.all_speaking() { 0 } else { 120 };
-            if (sender + probe.players - lead) % probe.players >= probe.active_talkers {
-                samples = &silence;
-            }
             if number < markers.len()
                 && lead == sender
-                && (marker_start..marker_start + MARKER_LENGTH_MS)
-                    .contains(&(elapsed_ms % marker_slot_ms))
+                && elapsed_ms % marker_slot_ms < MARKER_LENGTH_MS
             {
                 probe.sent[sender][number].get_or_init(|| {
+                    if !probe.all_speaking() {
+                        rtp_trace::marker("input-onset", sender, None, number, now.into_std());
+                    }
                     rtp_trace::marker("input", sender, None, number, now.into_std());
                     now
                 });
-                samples = &markers[number];
+                &markers[number]
+            } else if probe.sender_is_active(sender, lead) {
+                &regular
+            } else {
+                &silence
             }
-        }
+        } else if probe.sender_is_active(sender, probe.warmup_lead(tick)) {
+            if !warmup_input_recorded {
+                rtp_trace::phase_at("warmup-input", sender, now.into_std());
+                warmup_input_recorded = true;
+            }
+            &regular
+        } else {
+            &silence
+        };
         previous_frame = now;
         source
             .capture_frame(&AudioFrame {
@@ -851,20 +984,22 @@ async fn hear_tone(
             _ => {}
         }
     };
-    verify_tone(&track, hz).await
+    verify_tone(&track, hz).await.map(|_| ())
 }
 
-async fn verify_tone(track: &RemoteAudioTrack, hz: f64) -> Result<()> {
+async fn verify_tone(track: &RemoteAudioTrack, hz: f64) -> Result<Instant> {
     let mut stream = remote_pcm_stream(track);
     let mut verified_samples = 0;
+    let mut onset = None;
     while verified_samples < 4800 {
         let frame = stream.next().await.ok_or("decoded stream ended early")?;
         if frame.sample_rate == 48_000 && frame.num_channels == 1 && contains_tone(&frame.data, hz)
         {
+            onset.get_or_insert_with(Instant::now);
             verified_samples += frame.samples_per_channel;
         }
     }
-    Ok(())
+    onset.ok_or("track completed warmup without a recognized sample".into())
 }
 
 async fn exercise(
@@ -1188,6 +1323,27 @@ async fn exercise_players(
     let pause_playout = std::env::var("DUIPIN_TEST_PLAYOUT_PAUSE").as_deref() == Ok("1");
     let pause_sender = std::env::var("DUIPIN_TEST_SENDER_PAUSE").as_deref() == Ok("1");
     let relay_stall = tunnel::host_relay_stall_requested();
+    let narrow_audio = std::env::var("DUIPIN_TEST_NARROW_AUDIO").as_deref() == Ok("1");
+    let sfu_audio_loss = std::env::var("DUIPIN_TEST_SFU_AUDIO_LOSS").as_deref() == Ok("1");
+    if (narrow_audio || sfu_audio_loss)
+        && (players != MAX_PLAYERS
+            || mixed_routes
+            || !tunnel::limited_relay_requested()
+            || active_talkers != players)
+    {
+        return Err(
+            "codec and loss comparison requires five active players on the capped local relay"
+                .into(),
+        );
+    }
+    println!(
+        "test voice encoder: {}",
+        if narrow_audio {
+            "16 kb/s Opus, no RED"
+        } else {
+            "24 kb/s Opus, RED"
+        }
+    );
     let inject_fault = injection.is_some() || relay_stall || pause_playout || pause_sender;
     if inject_fault && active_talkers != players {
         return Err("fault drills require continuous tones from all players".into());
@@ -1203,10 +1359,13 @@ async fn exercise_players(
             }
             let url = format!("ws://127.0.0.1:{gateway}");
             rtp_trace::phase("rtc-start", player);
-            let result = timeout(Duration::from_secs(25), join_microphone(&url, &token))
-                .await
-                .map_err(|_| format!("{id} timed out joining LiveKit"))?
-                .map_err(|e| format!("{id} LiveKit join: {e}"))?;
+            let result = timeout(
+                Duration::from_secs(25),
+                TEST_NARROW_AUDIO.scope(narrow_audio, join_microphone(&url, &token)),
+            )
+            .await
+            .map_err(|_| format!("{id} timed out joining LiveKit"))?
+            .map_err(|e| format!("{id} LiveKit join: {e}"))?;
             rtp_trace::phase("rtc-ready", player);
             Ok::<_, String>(result)
         },
@@ -1218,6 +1377,7 @@ async fn exercise_players(
         .map(|(index, (id, _))| (id.as_str(), format!("player {} in voice", index + 1)))
         .collect();
     let probe = Arc::new(AudioProbe {
+        warmup_start: (active_talkers != players).then(Instant::now),
         players,
         active_talkers,
         long_run: inject_fault
@@ -1266,6 +1426,19 @@ async fn exercise_players(
             let end = start + Duration::from_millis(probe.marker_window_ms());
             rtp_trace::phase_at("probe-start", 0, start.into_std());
             rtp_trace::phase_at("probe-end", 0, end.into_std());
+            if sfu_audio_loss {
+                let starts_at = start + Duration::from_millis(12 * probe.marker_slot_ms());
+                // Audio-only tracks use LiveKit's registered Opus (111) and RED (63) types.
+                let payload_type = if narrow_audio { 111 } else { 63 };
+                SFU_AUDIO_LOSS
+                    .set(Mutex::new(SfuAudioLoss {
+                        starts_at,
+                        payload_type,
+                        dropped: HashMap::new(),
+                    }))
+                    .map_err(|_| "SFU audio loss fixture initialized twice")?;
+                rtp_trace::phase_at("sfu-audio-loss-start", 0, starts_at.into_std());
+            }
             println!(
                 "measuring {active_talkers} of {players} active PCM senders for {} ms (staggered RTC start: {stagger_rtc})",
                 probe.observation_ms()
@@ -1405,6 +1578,21 @@ async fn exercise_players(
             let decoded = report_probe("decoded", &decoded, probe);
             println!("mixed callback low-level runs describe the entire receiver mix");
             let rendered = report_probe("mixed callback", &rendered, probe);
+            if sfu_audio_loss {
+                let loss = SFU_AUDIO_LOSS.get().unwrap().lock().unwrap();
+                let tracks = loss.dropped.len();
+                let expected = (players - 1).pow(2);
+                let packets: usize = loss.dropped.values().map(|&count| usize::from(count)).sum();
+                println!(
+                    "injected SFU->guest SRTP loss: {packets} packets across {tracks} receiver tracks; up to {LOSS_PACKETS_PER_TRACK} consecutive packets per track (RTP payload type {})",
+                    loss.payload_type,
+                );
+                if tracks != expected || packets != expected * usize::from(LOSS_PACKETS_PER_TRACK) {
+                    return Err(format!(
+                        "expected a complete burst on all {expected} receiver tracks"
+                    ));
+                }
+            }
             let uplink = if rtp_trace::timeline_requested()
                 || tunnel::limited_relay_requested()
                 || tunnel::host_relay_outgoing_bytes().is_some()
@@ -1447,10 +1635,33 @@ async fn exercise_players(
     .await;
     result?;
     let routes = verify_iroh_routes(guests, mixed_routes).await?;
+    let relay_count = routes.iter().filter(|&&route| route == "relay").count();
+    let host_routes = timeout(Duration::from_secs(3), async {
+        loop {
+            let summary = host.overlay.connection_summary();
+            if (summary.direct, summary.relay, summary.unknown)
+                == (guests.len() - relay_count, relay_count, 0)
+            {
+                return summary;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "unexpected host link counts for guest routes {routes:?}: {:?}",
+            host.overlay.connection_summary()
+        )
+    })?;
     println!(
         "verified {} decoded and mixed PCM paths and {players}-player chat through iroh {}",
         players * (players - 1),
         routes.join(", ")
+    );
+    println!(
+        "host counted {} direct and {} relay connections",
+        host_routes.direct, host_routes.relay
     );
     Ok(())
 }
@@ -1593,7 +1804,7 @@ async fn hear_other_players(
                     let warmup_track = track.clone();
                     let frequency = *frequency;
                     warmup.spawn(async move {
-                        timeout(
+                        let onset = timeout(
                             Duration::from_secs(8),
                             verify_tone(&warmup_track, frequency),
                         )
@@ -1601,6 +1812,13 @@ async fn hear_other_players(
                         .map_err(|_| {
                             format!("player {} did not hear player {}", receiver + 1, sender + 1)
                         })??;
+                        rtp_trace::marker(
+                            "warmup-tone-onset",
+                            sender,
+                            Some(receiver),
+                            0,
+                            onset.into_std(),
+                        );
                         rtp_trace::marker(
                             "first-tone",
                             sender,

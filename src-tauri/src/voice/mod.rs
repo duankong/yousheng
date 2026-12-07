@@ -42,6 +42,7 @@ const SDK_PCM_QUEUE_FRAMES: usize = 3;
 const NORMAL_PLAYOUT_SAMPLES: usize = 4 * BLOCK;
 const MIN_PCM_QUEUE_SAMPLES: usize = 6 * BLOCK;
 const NORMAL_PCM_MAX_AGE: Duration = Duration::from_millis(80);
+const PLAYOUT_PAUSE_MARGIN: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -162,6 +163,7 @@ struct Mixer {
     tracks: HashMap<TrackSid, VoiceTrack>,
     peers: HashMap<String, PeerGain>,
     callback_samples: usize,
+    last_playout_callback: Option<Instant>,
     pcm_stats: PcmStats,
     pcm_residence: PcmResidenceWindow,
 }
@@ -202,8 +204,25 @@ impl Mixer {
         mixed_at: Instant,
     ) {
         let (limit, cutoff) = if let Some(callback_samples) = callback_samples {
+            // Allow for either device callback size when the request changes.
+            let expected_interval = Duration::from_micros(
+                self.callback_samples.max(callback_samples) as u64 * 1_000_000 / u64::from(RATE),
+            );
+            let resumed = self
+                .last_playout_callback
+                .replace(mixed_at)
+                .is_some_and(|previous| {
+                    mixed_at - previous > expected_interval + PLAYOUT_PAUSE_MARGIN
+                });
             self.callback_samples = callback_samples;
-            let limit = self.playout_limit();
+            // After a pause, shorten the backlog once and keep two sink frames
+            // of headroom for short callbacks. Longer buffers keep their usual limit.
+            let normal_limit = self.playout_limit();
+            let limit = if resumed {
+                normal_limit.min(callback_samples.saturating_add(2 * BLOCK))
+            } else {
+                normal_limit
+            };
             // Leave a full callback's worth of time on devices with longer buffers.
             let max_age = NORMAL_PCM_MAX_AGE.max(Duration::from_micros(
                 (limit + BLOCK) as u64 * 1_000_000 / u64::from(RATE),
@@ -286,7 +305,8 @@ impl Mixer {
         sample
     }
 
-    fn reset_pcm_diagnostics(&mut self) {
+    fn begin_call(&mut self) {
+        self.last_playout_callback = None;
         self.pcm_stats = PcmStats::default();
         self.pcm_residence = PcmResidenceWindow::default();
     }
@@ -789,6 +809,21 @@ pub(crate) async fn join_microphone(
         dtx: true,
         ..Default::default()
     };
+    #[cfg(test)]
+    let publish = if crate::scenario_tests::TEST_NARROW_AUDIO
+        .try_with(|&narrow| narrow)
+        .unwrap_or(false)
+    {
+        TrackPublishOptions {
+            audio_encoding: Some(livekit::options::AudioEncoding {
+                max_bitrate: 16_000,
+            }),
+            red: false,
+            ..publish
+        }
+    } else {
+        publish
+    };
     options
         .publish_tracks
         .push((LocalTrack::Audio(track), publish));
@@ -860,7 +895,7 @@ impl VoiceEngine {
             *closing = Some(ClosingRoom::new(room));
             return;
         }
-        self.audio.mix.lock().unwrap().reset_pcm_diagnostics();
+        self.audio.mix.lock().unwrap().begin_call();
         let call = CallAudio {
             source,
             capture_timing: Arc::new(CaptureTiming::default()),
@@ -1247,6 +1282,67 @@ mod tests {
         assert_eq!(pcm.trimmed_samples_total, BLOCK as u64);
         assert_eq!(pcm.expired_samples_total, BLOCK as u64);
         assert_eq!(pcm.unfilled_track_samples_total, 0);
+    }
+
+    #[tokio::test]
+    async fn resumed_playout_releases_a_short_callback_backlog_once() {
+        let mut mix = Mixer::default();
+        let sid = add_track(&mut mix, "one", VecDeque::new());
+        let start = Instant::now();
+        let tick = |frame: u64| start + Duration::from_millis(frame * 10);
+        let mut output = [0.0; BLOCK];
+        push_pcm(&mut mix, &sid, &[1024; BLOCK], tick(0));
+        mix.mix_block(&mut output, false, Some(BLOCK), tick(0));
+
+        for frame in 1..=4 {
+            push_pcm(&mut mix, &sid, &[frame as i16 * 1024; BLOCK], tick(frame));
+        }
+        mix.mix_block(&mut output, false, Some(BLOCK), tick(4));
+        assert!(output.iter().all(|&sample| sample == 2048.0));
+        assert_eq!(mix.tracks[&sid].samples.len(), 2 * BLOCK);
+
+        for frame in 5..=200 {
+            push_pcm(&mut mix, &sid, &[frame as i16; BLOCK], tick(frame));
+            mix.mix_block(&mut output, false, Some(BLOCK), tick(frame));
+        }
+        assert!(output.iter().all(|&sample| sample == 198.0));
+        assert_eq!(mix.tracks[&sid].samples.len(), 2 * BLOCK);
+
+        for frame in 201..=202 {
+            mix.mix_block(&mut output, false, Some(BLOCK), tick(frame));
+            assert!(output.iter().all(|&sample| sample == (frame - 2) as f32));
+        }
+        let pcm = mix.sample_pcm();
+        assert_eq!(pcm.trimmed_samples_total, BLOCK as u64);
+        assert_eq!(pcm.expired_samples_total, 0);
+        assert_eq!(pcm.unfilled_track_samples_total, 0);
+    }
+
+    #[tokio::test]
+    async fn shorter_playout_callback_accounts_for_the_previous_device_interval() {
+        let mut mix = Mixer::default();
+        let sid = add_track(&mut mix, "one", VecDeque::new());
+        let start = Instant::now();
+        let mut output = [0.0; BLOCK];
+        mix.mix_block(&mut output, false, Some(5 * BLOCK), start);
+
+        for frame in 1..=4 {
+            push_pcm(
+                &mut mix,
+                &sid,
+                &[frame as i16 * 1024; BLOCK],
+                start + Duration::from_millis(frame * 10),
+            );
+        }
+        mix.mix_block(
+            &mut output,
+            false,
+            Some(BLOCK),
+            start + Duration::from_millis(50),
+        );
+        assert!(output.iter().all(|&sample| sample == 1024.0));
+        assert_eq!(mix.tracks[&sid].samples.len(), 3 * BLOCK);
+        assert_eq!(mix.sample_pcm().trimmed_samples_total, 0);
     }
 
     #[tokio::test]

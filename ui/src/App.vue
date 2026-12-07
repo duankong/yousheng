@@ -19,7 +19,13 @@ import type { PeerSettings, ProfileUpdate } from './model'
 type Panel = 'join' | 'invite' | 'close' | 'audio' | 'updates' | 'diagnostics' | 'profile' | 'connection' | ''
 const panelTitles: Record<Panel, string> = { join: '加入房间', invite: '邀请好友', close: '关闭房间？', audio: '软件设置', updates: '软件设置', diagnostics: '软件设置', profile: '个人资料', connection: '房间连接详情', '': '' }
 const transportLabels = { direct: '直连', relay: '中继', local: '本机房主', unknown: '暂未确定' }
-type ConnectionDetails = { transport: keyof typeof transportLabels; rttMs: number | null }
+type ConnectionDetails = {
+  transport: keyof typeof transportLabels
+  rttMs: number | null
+  hostLinks: { direct: number; relay: number; unknown: number; queuedDatagramBytes: number } | null
+  mediaReceiveRetrying: boolean
+}
+const byteCount = new Intl.NumberFormat('zh-CN')
 const historyDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
 const panel = ref<Panel>('')
 const details = ref<ConnectionDetails>()
@@ -338,13 +344,18 @@ watch(offline, message => {
             <template v-if="details">
               <div><dt>连接方式</dt><dd>{{ transportLabels[details.transport] }}</dd></div>
               <div v-if="details.transport !== 'local'"><dt>和房主的网络往返时间</dt><dd>{{ details.rttMs === null ? '暂无数据' : details.rttMs < 1 ? '小于 1 ms' : Math.round(details.rttMs) + ' ms' }}</dd></div>
+              <template v-if="details.hostLinks">
+                <div><dt>已认证连接</dt><dd>直连 {{ details.hostLinks.direct }} · 中继 {{ details.hostLinks.relay }} · 待确定 {{ details.hostLinks.unknown }}</dd></div>
+                <div><dt>QUIC 数据报发送积压</dt><dd>{{ byteCount.format(details.hostLinks.queuedDatagramBytes) }} B</dd></div>
+              </template>
             </template>
             <div v-if="lastChatReceipt"><dt>最近一条文字消息</dt>
               <dd>{{ lastChatReceipt.elapsedMs === undefined ? '等待房主确认' : (lastChatReceipt.confirmed ? '房主已确认' : '未确认') + ' · ' + lastChatReceipt.elapsedMs + ' ms' }}</dd></div>
           </dl>
-          <p v-if="details?.transport === 'local'" class="dialog-desc">房间在这台电脑上运行。队友可在自己的连接详情中查看网络延迟。</p>
+          <p v-if="details?.hostLinks" class="dialog-desc">每 2 秒采样一次。发送积压汇总本机各连接的数据报队列。</p>
+          <p v-if="details?.mediaReceiveRetrying" class="dialog-desc">本机语音发送正在恢复，文字聊天可继续使用。</p>
         </div>
-        <footer v-if="details?.transport !== 'local'" class="dialog-actions"><button class="button" :disabled="!details && !detailsError" @click="detailsRefresh++">刷新</button></footer>
+        <footer class="dialog-actions"><button class="button" :disabled="!details && !detailsError" @click="detailsRefresh++">刷新</button></footer>
       </div>
       <form v-else-if="panel === 'join'" class="join-form" @submit.prevent="enter(true)">
         <p v-if="hostRoomToClose" class="dialog-desc">加入成功后会关闭你的房间，当前成员会断开连接。</p>

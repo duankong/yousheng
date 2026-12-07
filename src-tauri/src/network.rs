@@ -13,8 +13,8 @@ use std::{
     future::Future,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -31,8 +31,9 @@ const PREFIX: &str = "duipin://join/";
 const MAX_PACKET: usize = 65509;
 const MAX_FLOWS: usize = 64;
 const FLOW_IDLE: Duration = Duration::from_secs(90);
-const HOST_RECEIVE_RETRY_MIN: Duration = Duration::from_millis(20);
-const HOST_RECEIVE_RETRY_MAX: Duration = Duration::from_secs(1);
+const UDP_RECEIVE_RETRY_MIN: Duration = Duration::from_millis(20);
+const UDP_RECEIVE_RETRY_MAX: Duration = Duration::from_secs(1);
+const GUEST_RECEIVE_RETRYING_DELAY: Duration = Duration::from_millis(320);
 const MAX_QUEUED_MEDIA_STREAMS: usize = 8;
 const MEDIA_STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const TRANSPORT_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -68,6 +69,8 @@ pub(crate) enum TransportEvent {
         forwarded_udp_local_send_errors: u64,
         host_udp_receive_errors: u64,
         host_udp_receive_recoveries: u64,
+        guest_udp_receive_errors: u64,
+        guest_udp_receive_recoveries: u64,
         media_stream_fallbacks: u64,
         media_stream_fallback_oversized_packets: u64,
         media_stream_fallback_datagram_unavailable_packets: u64,
@@ -124,6 +127,9 @@ struct MediaCounters {
     local_send_errors: AtomicU64,
     host_receive_errors: AtomicU64,
     host_receive_recoveries: AtomicU64,
+    guest_receive_errors: AtomicU64,
+    guest_receive_recoveries: AtomicU64,
+    guest_receive_retrying: AtomicBool,
     oversized: AtomicU64,
     datagram_unavailable: AtomicU64,
     datagram_rejected: AtomicU64,
@@ -167,12 +173,29 @@ fn selected_path(conn: &Connection) -> Option<(&'static str, Duration)> {
         .map(|path| (transport_label(path.remote_addr()), path.rtt()))
 }
 
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostLinkSummary {
+    pub(crate) direct: usize,
+    pub(crate) relay: usize,
+    pub(crate) unknown: usize,
+    queued_datagram_bytes: usize,
+}
+
+struct HostLinkSample {
+    path: &'static str,
+    queued_datagram_bytes: usize,
+}
+
+type HostLinks = Arc<Mutex<HashMap<u64, HostLinkSample>>>;
+
 fn observe_transport(
     conn: &Connection,
     role: Role,
     diagnostics: Diagnostics,
     media: Arc<MediaCounters>,
     sample_interval: Duration,
+    host_links: Option<HostLinks>,
 ) {
     let link_id = diagnostics.next_id();
     // Capture the free space before any bridge packets are sent. Noq subtracts
@@ -187,6 +210,21 @@ fn observe_transport(
                 .unwrap_or(("unknown", None));
             let quic = conn.stats();
             let free_datagram_space = conn.datagram_send_buffer_space();
+            let queued_datagram_bytes = empty_datagram_space.saturating_sub(free_datagram_space);
+            if let Some(links) = &host_links {
+                let mut links = links.lock().unwrap();
+                if matches!(phase, TransportSamplePhase::Final) {
+                    links.remove(&link_id);
+                } else {
+                    links.insert(
+                        link_id,
+                        HostLinkSample {
+                            path,
+                            queued_datagram_bytes,
+                        },
+                    );
+                }
+            }
             let (datagram_packets, datagram_bytes) = media.udp_datagram.sample();
             let (stream_queue_packets, stream_queue_bytes) = media.udp_stream_queue.sample();
             let (receive_packets, receive_bytes) = media.udp_receive.sample();
@@ -204,8 +242,7 @@ fn observe_transport(
                 quic_datagram_frames_received: quic.frame_rx.datagram,
                 quic_datagram_send_buffer_free_bytes: free_datagram_space,
                 quic_datagram_send_buffer_empty_free_bytes: empty_datagram_space,
-                quic_datagram_send_buffer_queued_payload_bytes: empty_datagram_space
-                    .saturating_sub(free_datagram_space),
+                quic_datagram_send_buffer_queued_payload_bytes: queued_datagram_bytes,
                 forwarded_udp_quic_datagram_admitted_packets: datagram_packets,
                 forwarded_udp_quic_datagram_admitted_bytes: datagram_bytes,
                 forwarded_udp_stream_queue_admitted_packets: stream_queue_packets,
@@ -215,6 +252,10 @@ fn observe_transport(
                 forwarded_udp_local_send_errors: media.local_send_errors.load(Ordering::Relaxed),
                 host_udp_receive_errors: media.host_receive_errors.load(Ordering::Relaxed),
                 host_udp_receive_recoveries: media.host_receive_recoveries.load(Ordering::Relaxed),
+                guest_udp_receive_errors: media.guest_receive_errors.load(Ordering::Relaxed),
+                guest_udp_receive_recoveries: media
+                    .guest_receive_recoveries
+                    .load(Ordering::Relaxed),
                 media_stream_fallbacks: stream_queue_packets,
                 media_stream_fallback_oversized_packets: media.oversized.load(Ordering::Relaxed),
                 media_stream_fallback_datagram_unavailable_packets: media
@@ -283,19 +324,20 @@ tokio::task_local! {
     pub(crate) static TEST_DATAGRAM_SEND_BUFFER_BYTES: usize;
     pub(crate) static TEST_TRANSPORT_SAMPLE_INTERVAL: Duration;
     pub(crate) static TEST_HOST_RECEIVE_FAULT: Option<Arc<TestHostReceiveFault>>;
+    static TEST_GUEST_RECEIVE_FAULT: std::cell::RefCell<Option<ReceiveFault>>;
 }
 
 #[cfg(test)]
-type HostReceiveAck = oneshot::Sender<(Instant, u16)>;
+type ReceiveFaultAck = oneshot::Sender<(Instant, u16)>;
 #[cfg(test)]
-pub(crate) type HostReceiveInjection = mpsc::Sender<HostReceiveAck>;
+pub(crate) type HostReceiveInjection = mpsc::Sender<ReceiveFaultAck>;
 #[cfg(test)]
-type HostReceiveFault = mpsc::Receiver<HostReceiveAck>;
+type ReceiveFault = mpsc::Receiver<ReceiveFaultAck>;
 
 #[cfg(test)]
 pub(crate) struct TestHostReceiveFault {
     flow: Option<u16>,
-    receiver: std::sync::Mutex<Option<HostReceiveFault>>,
+    receiver: std::sync::Mutex<Option<ReceiveFault>>,
 }
 
 #[cfg(test)]
@@ -419,13 +461,17 @@ impl HostFlow {
         let receiver = tokio::spawn(async move {
             let pump = async {
                 let mut buf = vec![0; MAX_PACKET];
-                let mut retry_delay = HOST_RECEIVE_RETRY_MIN;
+                let mut retry_delay = UDP_RECEIVE_RETRY_MIN;
                 loop {
                     #[cfg(not(test))]
                     let received = receiving.recv(&mut buf).await;
                     #[cfg(test)]
-                    let received =
-                        tests::recv_host_udp(&receiving, &mut buf, &mut receive_fault).await;
+                    let received = tests::recv_with_fault(
+                        &receiving,
+                        receiving.recv(&mut buf),
+                        &mut receive_fault,
+                    )
+                    .await;
                     let n = match received {
                         Ok(n) => n,
                         Err(_) => {
@@ -436,16 +482,16 @@ impl HostFlow {
                                 .host_receive_errors
                                 .fetch_add(1, Ordering::Relaxed);
                             tokio::time::sleep(retry_delay).await;
-                            retry_delay = (retry_delay * 2).min(HOST_RECEIVE_RETRY_MAX);
+                            retry_delay = (retry_delay * 2).min(UDP_RECEIVE_RETRY_MAX);
                             continue;
                         }
                     };
-                    if retry_delay > HOST_RECEIVE_RETRY_MIN {
+                    if retry_delay > UDP_RECEIVE_RETRY_MIN {
                         outgoing
                             .counters
                             .host_receive_recoveries
                             .fetch_add(1, Ordering::Relaxed);
-                        retry_delay = HOST_RECEIVE_RETRY_MIN;
+                        retry_delay = UDP_RECEIVE_RETRY_MIN;
                     }
                     #[cfg(test)]
                     if select_srtp_flow.is_some()
@@ -458,7 +504,14 @@ impl HostFlow {
                         receive_fault = fault.receiver.lock().unwrap().take();
                     }
                     #[cfg(test)]
-                    crate::scenario_tests::rtp_trace::packet("sfu-out", peer, id, &buf[..n]);
+                    {
+                        use crate::scenario_tests::{lose_sfu_audio, rtp_trace};
+                        if lose_sfu_audio(peer, id, &buf[..n]) {
+                            rtp_trace::packet("sfu-drop", peer, id, &buf[..n]);
+                            continue;
+                        }
+                        rtp_trace::packet("sfu-out", peer, id, &buf[..n]);
+                    }
                     if outgoing.send(id, &buf[..n]).is_err() {
                         return;
                     }
@@ -516,6 +569,7 @@ impl Ticket {
 pub struct HostEndpoint {
     ep: Endpoint,
     accept: JoinHandle<()>,
+    links: HostLinks,
 }
 impl HostEndpoint {
     pub async fn start(
@@ -544,17 +598,28 @@ impl HostEndpoint {
             .ok()
             .flatten();
         let endpoint = ep.clone();
+        let links = HostLinks::default();
+        let accepted_links = links.clone();
         let accept = tokio::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
                 let key = key.clone();
                 let diagnostics = diagnostics.clone();
+                let links = accepted_links.clone();
                 #[cfg(test)]
                 let receive_fault = receive_fault.clone();
                 tokio::spawn(async move {
                     let Ok(Ok(conn)) = timeout(Duration::from_secs(12), incoming).await else {
                         return;
                     };
-                    let run = run_host(&conn, &key, gateway, media, diagnostics, sample_interval);
+                    let run = run_host(
+                        &conn,
+                        &key,
+                        gateway,
+                        media,
+                        diagnostics,
+                        sample_interval,
+                        Some(links),
+                    );
                     #[cfg(test)]
                     let run = TEST_HOST_RECEIVE_FAULT.scope(receive_fault, run);
                     if run.await.is_err() {
@@ -563,7 +628,19 @@ impl HostEndpoint {
                 });
             }
         });
-        Ok(Self { ep, accept })
+        Ok(Self { ep, accept, links })
+    }
+    pub(crate) fn connection_summary(&self) -> HostLinkSummary {
+        let mut summary = HostLinkSummary::default();
+        for sample in self.links.lock().unwrap().values() {
+            match sample.path {
+                "direct" => summary.direct += 1,
+                "relay" => summary.relay += 1,
+                _ => summary.unknown += 1,
+            }
+            summary.queued_datagram_bytes += sample.queued_datagram_bytes;
+        }
+        summary
     }
     #[cfg(test)]
     pub fn id(&self) -> String {
@@ -639,6 +716,7 @@ async fn run_host(
     media: SocketAddrV4,
     diagnostics: Diagnostics,
     sample_interval: Duration,
+    links: Option<HostLinks>,
 ) -> Result<()> {
     #[cfg(test)]
     let peer = conn.remote_id();
@@ -661,6 +739,7 @@ async fn run_host(
         diagnostics,
         media_counters.clone(),
         sample_interval,
+        links,
     );
     let bridge = conn.clone();
     let streams = tokio::spawn(async move {
@@ -873,6 +952,7 @@ impl IncomingPackets {
 pub struct GuestEndpoint {
     ep: Endpoint,
     conn: Connection,
+    media_counters: Arc<MediaCounters>,
     tasks: Vec<JoinHandle<()>>,
     pub gateway: u16,
     pub media: SocketAddrV4,
@@ -929,6 +1009,7 @@ impl GuestEndpoint {
             diagnostics.handle(),
             media_counters.clone(),
             transport_sample_interval(),
+            None,
         );
         let stream_conn = conn.clone();
         let streams = tokio::spawn(async move {
@@ -943,26 +1024,63 @@ impl GuestEndpoint {
             }
         });
         let media_conn = conn.clone();
+        let bridge_counters = media_counters.clone();
         #[cfg(test)]
         let peer = ep.id();
+        #[cfg(test)]
+        let mut receive_fault = TEST_GUEST_RECEIVE_FAULT
+            .try_with(|fault| fault.borrow_mut().take())
+            .ok()
+            .flatten();
         let media_task = tokio::spawn(async move {
+            let media_counters = bridge_counters;
             let outgoing = OutgoingPackets::new(&media_conn, media_counters.clone());
             let mut senders = Flows::new();
             let mut buf = vec![0; MAX_PACKET];
             let mut packets = IncomingPackets::default();
             let mut expire = tokio::time::interval(FLOW_IDLE);
+            let retry = tokio::time::sleep(Duration::ZERO);
+            tokio::pin!(retry);
+            let mut waiting_to_retry = false;
+            let mut receive_failed = false;
+            let mut retry_delay = UDP_RECEIVE_RETRY_MIN;
             loop {
+                #[cfg(not(test))]
+                let receive_local = udp.recv_from(&mut buf);
+                #[cfg(test)]
+                let receive_local =
+                    tests::recv_with_fault(&udp, udp.recv_from(&mut buf), &mut receive_fault);
                 tokio::select! {
                     _=expire.tick()=>senders.expire(),
-                    received=udp.recv_from(&mut buf)=>{
+                    _=&mut retry, if waiting_to_retry=>waiting_to_retry=false,
+                    received=receive_local, if !waiting_to_retry=>{
                         let (n, source) = match received {
                             Ok(packet) => packet,
-                            // A late packet to a closed WebRTC port can report a peer
-                            // error on this shared socket's next receive (WSAECONNRESET).
-                            Err(e) if udp_peer_unavailable(&e) => continue,
-                            Err(_) => break,
+                            Err(e) => {
+                                media_counters.guest_receive_errors.fetch_add(1, Ordering::Relaxed);
+                                // A late send to a closed WebRTC port may report a peer error
+                                // on receive. Give one such error an immediate retry, then pace
+                                // repeats on this socket without pausing incoming media.
+                                let isolated_peer_error = !receive_failed && udp_peer_unavailable(&e);
+                                receive_failed = true;
+                                if !isolated_peer_error {
+                                    if retry_delay >= GUEST_RECEIVE_RETRYING_DELAY {
+                                        media_counters.guest_receive_retrying.store(true, Ordering::Relaxed);
+                                    }
+                                    retry.as_mut().reset(Instant::now() + retry_delay);
+                                    waiting_to_retry = true;
+                                    retry_delay = (retry_delay * 2).min(UDP_RECEIVE_RETRY_MAX);
+                                }
+                                continue;
+                            }
                         };
                         if !matches!(source,SocketAddr::V4(v) if *v.ip()==ip || v.ip().is_loopback()) {continue}
+                        if receive_failed {
+                            media_counters.guest_receive_recoveries.fetch_add(1, Ordering::Relaxed);
+                            media_counters.guest_receive_retrying.store(false, Ordering::Relaxed);
+                            receive_failed = false;
+                            retry_delay = UDP_RECEIVE_RETRY_MIN;
+                        }
                         senders.insert(source.port(),source);
                         #[cfg(test)]
                         crate::scenario_tests::rtp_trace::packet("guest-out", peer, source.port(), &buf[..n]);
@@ -986,6 +1104,7 @@ impl GuestEndpoint {
         Ok(Self {
             ep,
             conn,
+            media_counters,
             tasks: vec![streams, media_task],
             gateway,
             media,
@@ -1001,6 +1120,12 @@ impl GuestEndpoint {
 
     pub(crate) fn host_id(&self) -> iroh::EndpointId {
         self.conn.remote_id()
+    }
+
+    pub(crate) fn media_receive_retrying(&self) -> bool {
+        self.media_counters
+            .guest_receive_retrying
+            .load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -1027,14 +1152,15 @@ mod tests {
     use super::*;
     use iroh::endpoint::QuicTransportConfig;
 
-    pub(super) async fn recv_host_udp(
+    pub(super) async fn recv_with_fault<T>(
         socket: &UdpSocket,
-        buffer: &mut [u8],
-        fault: &mut Option<HostReceiveFault>,
-    ) -> std::io::Result<usize> {
+        receive: impl Future<Output = std::io::Result<T>>,
+        fault: &mut Option<ReceiveFault>,
+    ) -> std::io::Result<T> {
+        tokio::pin!(receive);
         if let Some(inject) = fault {
             tokio::select! {
-                result = socket.recv(buffer) => return result,
+                result = &mut receive => return result,
                 result = inject.recv() => {
                     if let Some(ack) = result {
                         let _ = ack.send((Instant::now(), socket.local_addr()?.port()));
@@ -1044,7 +1170,7 @@ mod tests {
                 }
             }
         }
-        socket.recv(buffer).await
+        receive.await
     }
 
     fn local_endpoint() -> Builder {
@@ -1074,6 +1200,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guest_receive_failure_recovers_on_same_port_without_interrupting_the_tunnel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let media = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V4(media_addr) = media.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let gateway = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let gateway_port = gateway.local_addr().unwrap().port();
+        let diagnostics = Diagnostics::default();
+        let key = "a".repeat(64);
+        let host = TEST_RELAY
+            .scope(
+                iroh::RelayMap::empty(),
+                TEST_RELAY_WITH_IP.scope(
+                    true,
+                    Box::pin(HostEndpoint::start(
+                        [42; 32],
+                        key.clone(),
+                        gateway_port,
+                        media_addr,
+                        diagnostics.clone(),
+                    )),
+                ),
+            )
+            .await
+            .unwrap();
+        let port = host
+            .ep
+            .bound_sockets()
+            .iter()
+            .find(|addr| addr.is_ipv4())
+            .unwrap()
+            .port();
+        let ticket = Ticket {
+            address: EndpointAddr::new(host.ep.id())
+                .with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
+            key,
+        };
+        let (inject, receiver) = mpsc::channel(1);
+        let room_diagnostics = diagnostics.room(Role::Guest);
+        let guest = TEST_RELAY
+            .scope(
+                iroh::RelayMap::empty(),
+                TEST_RELAY_WITH_IP.scope(
+                    true,
+                    TEST_GUEST_RECEIVE_FAULT.scope(
+                        std::cell::RefCell::new(Some(receiver)),
+                        Box::pin(GuestEndpoint::start(&ticket, &room_diagnostics)),
+                    ),
+                ),
+            )
+            .await
+            .unwrap();
+        let player = UdpSocket::bind((*guest.media.ip(), 0)).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            let mut chat = TcpStream::connect((Ipv4Addr::LOCALHOST, guest.gateway))
+                .await
+                .unwrap();
+            chat.write_all(b"one").await.unwrap();
+            let (mut server, _) = gateway.accept().await.unwrap();
+            let mut message = [0; 3];
+            server.read_exact(&mut message).await.unwrap();
+            assert_eq!(&message, b"one");
+
+            let mut buffer = [0; 16];
+            player.send_to(b"first", guest.media).await.unwrap();
+            let (size, original_flow) = media.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..size], b"first");
+
+            let (ack, injected) = oneshot::channel();
+            inject.send(ack).await.unwrap();
+            let (mut last_fault, original_guest_port) = injected.await.unwrap();
+            assert_eq!(original_guest_port, guest.media.port());
+            assert!(!guest.media_receive_retrying());
+
+            chat.write_all(b"two").await.unwrap();
+            server.read_exact(&mut message).await.unwrap();
+            assert_eq!(&message, b"two");
+            server.write_all(b"ACK").await.unwrap();
+            chat.read_exact(&mut message).await.unwrap();
+            assert_eq!(&message, b"ACK");
+
+            media.send_to(b"reverse", original_flow).await.unwrap();
+            let (size, source) = timeout(Duration::from_secs(1), player.recv_from(&mut buffer))
+                .await
+                .expect("guest UDP receive failure stopped reverse media")
+                .unwrap();
+            assert_eq!(&buffer[..size], b"reverse");
+            assert_eq!(source, SocketAddr::V4(guest.media));
+
+            for _ in 0..4 {
+                let (ack, injected) = oneshot::channel();
+                inject.send(ack).await.unwrap();
+                let (fault_at, port) = injected.await.unwrap();
+                assert_eq!(port, original_guest_port);
+                assert!(fault_at - last_fault >= Duration::from_millis(15));
+                last_fault = fault_at;
+            }
+            assert!(guest.media_receive_retrying());
+            media
+                .send_to(b"still receiving", original_flow)
+                .await
+                .unwrap();
+            let (size, _) = player.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..size], b"still receiving");
+            chat.write_all(b"ACK").await.unwrap();
+            server.read_exact(&mut message).await.unwrap();
+            assert_eq!(&message, b"ACK");
+            assert!(guest.media_receive_retrying());
+
+            player.send_to(b"resumed", guest.media).await.unwrap();
+            let (size, flow) = media.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..size], b"resumed");
+            assert_eq!(flow, original_flow);
+            assert!(!guest.media_receive_retrying());
+            assert_eq!(
+                guest
+                    .media_counters
+                    .guest_receive_errors
+                    .load(Ordering::Relaxed),
+                5
+            );
+            assert_eq!(
+                guest
+                    .media_counters
+                    .guest_receive_recoveries
+                    .load(Ordering::Relaxed),
+                1
+            );
+        })
+        .await
+        .expect("guest media did not recover on its original UDP port");
+        guest.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
     async fn host_receive_failure_recovers_on_same_port_without_interrupting_the_tunnel() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1095,6 +1359,7 @@ mod tests {
                 media_addr,
                 Diagnostics::default(),
                 TRANSPORT_SAMPLE_INTERVAL,
+                None,
             )
             .await
         }));
@@ -1349,6 +1614,7 @@ mod tests {
                 media_addr,
                 host_diagnostics,
                 TRANSPORT_SAMPLE_INTERVAL,
+                None,
             )
             .await
         });

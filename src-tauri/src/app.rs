@@ -2,7 +2,7 @@ use crate::{
     client::{emit_room, AcceptedRoom, Client, ClientCommands, RoomSocket},
     diagnostics::{Diagnostics, Role, RoomDiagnostics, RoomPhase},
     host::{Host, HostIdentity},
-    network::{GuestEndpoint, Ticket},
+    network::{GuestEndpoint, HostLinkSummary, Ticket},
     player_profile,
     preferences::{Preferences, Profile, RecentRoom},
     voice::{AudioSettings, PeerGain, VoiceEngine},
@@ -99,6 +99,8 @@ struct ConnectionInfo {
 struct ConnectionDetails {
     transport: &'static str,
     rtt_ms: Option<f64>,
+    host_links: Option<HostLinkSummary>,
+    media_receive_retrying: bool,
 }
 
 #[tauri::command]
@@ -112,7 +114,18 @@ async fn lobby_connection_details(state: State<'_, Desktop>) -> Result<Connectio
             None => ("unknown", None),
         },
     };
-    Ok(ConnectionDetails { transport, rtt_ms })
+    Ok(ConnectionDetails {
+        transport,
+        rtt_ms,
+        host_links: session
+            .host
+            .as_ref()
+            .map(|host| host.overlay.connection_summary()),
+        media_receive_retrying: session
+            .guest
+            .as_ref()
+            .is_some_and(GuestEndpoint::media_receive_retrying),
+    })
 }
 
 #[tauri::command]
