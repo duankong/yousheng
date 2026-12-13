@@ -22,13 +22,35 @@ const transportLabels = { direct: '直连', relay: '中继', local: '本机房�
 type ConnectionDetails = {
   transport: keyof typeof transportLabels
   rttMs: number | null
-  hostLinks: { direct: number; relay: number; unknown: number; queuedDatagramBytes: number } | null
+  hostLinks: {
+    direct: number
+    relay: number
+    unknown: number
+    queuedDatagramBytes: number
+    directMaxRttMs: number | null
+    relayMaxRttMs: number | null
+    directSendKbps: number | null
+    relaySendKbps: number | null
+    oldestSampleAgeMs: number | null
+    staleLinks: number
+    sampledRelayLinks: number
+    slowRelayLinks: number
+    relayPressure: boolean
+  } | null
   mediaReceiveRetrying: boolean
 }
 const byteCount = new Intl.NumberFormat('zh-CN')
+function rttLabel(ms: number | null) {
+  return ms === null ? '暂无数据' : ms < 1 ? '小于 1 ms' : Math.round(ms) + ' ms'
+}
+function routeLabel(ms: number | null, kbps: number | null) {
+  const rate = kbps === null ? '采样中' : kbps > 0 && kbps < 1 ? '<1 kb/s' : byteCount.format(Math.round(kbps)) + ' kb/s'
+  return rttLabel(ms) + ' · ' + rate
+}
 const historyDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
 const panel = ref<Panel>('')
 const details = ref<ConnectionDetails>()
+const hostLinks = computed(() => details.value?.hostLinks)
 const detailsRefresh = ref(0)
 const detailsError = ref(false)
 const invite = ref('')
@@ -83,19 +105,27 @@ const hostRoomToClose = computed(() => {
 const joinFeedback = computed(() => joinStatus.value === 'cancelling' ? '正在取消加入…'
   : joinStatus.value === 'finishing' ? '正在完成房间切换，请稍候。' : '')
 
-watch([panel, session, detailsRefresh], async ([view, current], _, onCleanup) => {
+watch([panel, session, detailsRefresh], ([view, current], _, onCleanup) => {
   if (view !== 'connection') return
   details.value = undefined
   detailsError.value = false
   if (!current) return
   let cancelled = false
-  onCleanup(() => { cancelled = true })
-  try {
-    const result = await invoke<ConnectionDetails>('lobby_connection_details')
-    if (!cancelled) details.value = result
-  } catch {
-    if (!cancelled) detailsError.value = true
+  let refresh: ReturnType<typeof setTimeout> | undefined
+  onCleanup(() => { cancelled = true; clearTimeout(refresh) })
+  async function readDetails() {
+    try {
+      const result = await invoke<ConnectionDetails>('lobby_connection_details')
+      if (cancelled) return
+      details.value = result
+      if (result.hostLinks) refresh = setTimeout(readDetails, 2000)
+    } catch {
+      if (cancelled) return
+      details.value = undefined
+      detailsError.value = true
+    }
   }
+  void readDetails()
 })
 let timer: ReturnType<typeof setTimeout> | undefined
 onBeforeUnmount(() => clearTimeout(timer))
@@ -337,22 +367,30 @@ watch(offline, message => {
       :updater="updater" :controls="audioControls" @tab="panel = $event" @close="closePanel" />
     <Dialog v-else-if="panel" :key="panel" :title="panelTitles[panel]" :dismissible="!busy || canDismissJoin" @close="closePanel">
       <div v-if="panel === 'connection'">
-        <div role="status">
-          <p v-if="detailsError" class="dialog-desc">暂时无法读取连接信息，请刷新重试。</p>
-          <p v-else-if="!details" class="dialog-desc">正在读取连接信息…</p>
+        <div>
+          <p v-if="detailsError" class="dialog-desc" role="status">暂时无法读取连接信息，请刷新重试。</p>
+          <p v-else-if="!details" class="dialog-desc" role="status">正在读取连接信息…</p>
           <dl v-if="details || lastChatReceipt" class="connection-facts">
             <template v-if="details">
               <div><dt>连接方式</dt><dd>{{ transportLabels[details.transport] }}</dd></div>
-              <div v-if="details.transport !== 'local'"><dt>和房主的网络往返时间</dt><dd>{{ details.rttMs === null ? '暂无数据' : details.rttMs < 1 ? '小于 1 ms' : Math.round(details.rttMs) + ' ms' }}</dd></div>
-              <template v-if="details.hostLinks">
-                <div><dt>已认证连接</dt><dd>直连 {{ details.hostLinks.direct }} · 中继 {{ details.hostLinks.relay }} · 待确定 {{ details.hostLinks.unknown }}</dd></div>
-                <div><dt>QUIC 数据报发送积压</dt><dd>{{ byteCount.format(details.hostLinks.queuedDatagramBytes) }} B</dd></div>
+              <div v-if="details.transport !== 'local'"><dt>和房主的网络往返时间</dt><dd>{{ rttLabel(details.rttMs) }}</dd></div>
+              <template v-if="hostLinks">
+                <div><dt>已认证连接</dt><dd>直连 {{ hostLinks.direct }} · 中继 {{ hostLinks.relay }} · 待确定 {{ hostLinks.unknown }}</dd></div>
+                <div v-if="hostLinks.direct"><dt>直连往返 · 发送</dt><dd>{{ routeLabel(hostLinks.directMaxRttMs, hostLinks.directSendKbps) }}</dd></div>
+                <div v-if="hostLinks.relay"><dt>中继往返 · 发送</dt><dd>{{ routeLabel(hostLinks.relayMaxRttMs, hostLinks.relaySendKbps) }}</dd></div>
+                <div><dt>本机 QUIC 数据报积压</dt><dd>{{ hostLinks.staleLinks ? '数据不全' : byteCount.format(hostLinks.queuedDatagramBytes) + ' B' }}</dd></div>
+                <div v-if="hostLinks.oldestSampleAgeMs !== null"><dt>最早采样</dt><dd>{{ (hostLinks.oldestSampleAgeMs / 1000).toFixed(1) }} 秒前<span v-if="hostLinks.staleLinks"> · {{ hostLinks.staleLinks }} 条已过期</span></dd></div>
               </template>
             </template>
             <div v-if="lastChatReceipt"><dt>最近一条文字消息</dt>
               <dd>{{ lastChatReceipt.elapsedMs === undefined ? '等待房主确认' : (lastChatReceipt.confirmed ? '房主已确认' : '未确认') + ' · ' + lastChatReceipt.elapsedMs + ' ms' }}</dd></div>
           </dl>
-          <p v-if="details?.hostLinks" class="dialog-desc">每 2 秒采样一次。发送积压汇总本机各连接的数据报队列。</p>
+          <template v-if="hostLinks">
+            <p v-if="hostLinks.relayPressure" class="dialog-desc relay-warning" role="status">{{ hostLinks.slowRelayLinks }} 条中继连接持续变慢，共用的中继路径可能拥堵。</p>
+            <p v-else-if="hostLinks.slowRelayLinks" class="dialog-desc">1 条中继连接持续变慢。</p>
+            <p v-else-if="hostLinks.relay && hostLinks.sampledRelayLinks < hostLinks.relay" class="dialog-desc">中继样本不足，正在收集数据。</p>
+            <p class="dialog-desc">每 2 秒刷新。显示最长往返时间和 QUIC 发送速率合计，新连接和刚切换路径的连接暂不计入速率。积压仅统计本机数据报队列。</p>
+          </template>
           <p v-if="details?.mediaReceiveRetrying" class="dialog-desc">本机语音发送正在恢复，文字聊天可继续使用。</p>
         </div>
         <footer class="dialog-actions"><button class="button" :disabled="!details && !detailsError" @click="detailsRefresh++">刷新</button></footer>
@@ -389,6 +427,7 @@ watch(offline, message => {
 </template>
 
 <style scoped>
+.relay-warning { color: var(--danger); font-weight: 600; }
 .recovery-item { padding: 12px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
 .recovery-item span { margin-inline-start: 8px; color: var(--muted); }
 .recovery-original { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }

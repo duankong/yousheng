@@ -90,7 +90,7 @@ pub(super) fn expect_relay() -> bool {
     std::env::var("DUIPIN_FORCE_RELAY").as_deref() == Ok("1") || local_relay_requested()
 }
 
-fn local_relay_requested() -> bool {
+pub(super) fn local_relay_requested() -> bool {
     std::env::var("DUIPIN_TEST_LOCAL_RELAY").as_deref() == Ok("1")
 }
 

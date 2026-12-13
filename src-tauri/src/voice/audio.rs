@@ -316,27 +316,20 @@ impl CaptureInput {
         let (mut packet_start, measured_timing) =
             capture_packet_start(callback_at, timestamp, packet_duration);
         // Compare sample times on the device clock so callback scheduling can vary.
-        let mut next_capture = measured_timing
-            .then_some(timestamp.capture)
-            .and_then(|capture| capture.add(packet_duration))
-            .map(|expected| (expected, timestamp.callback));
-        let expected = self
+        let mut capture = measured_timing.then_some((timestamp.capture, timestamp.callback));
+        if let Some((expected, previous_callback)) = self
             .next_capture
-            .filter(|&(_, previous_callback)| timestamp.callback >= previous_callback)
-            .map(|(expected, _)| expected);
-        if let (Some(expected), Some(_)) = (expected, next_capture) {
-            if timestamp
-                .capture
-                .duration_since(&expected)
-                .is_some_and(|gap| gap > CAPTURE_TIMESTAMP_TOLERANCE)
-            {
-                self.framer.reset();
+            .filter(|&(_, previous)| !measured_timing || timestamp.callback >= previous)
+        {
+            if !measured_timing {
+                // Even the callback stamp can be invalid. Advance by the sample
+                // count and wait for a valid pair before inferring a clock reset.
+                capture = Some((expected, previous_callback));
             } else if expected
                 .duration_since(&timestamp.capture)
                 .is_some_and(|overlap| overlap > CAPTURE_TIMESTAMP_TOLERANCE)
             {
-                // Use the previous packet's expected successor while the callback
-                // clock still supports it. The estimate cannot anchor future packets.
+                capture = Some((expected, timestamp.callback));
                 let projected = cpal::InputStreamTimestamp {
                     capture: expected,
                     ..timestamp
@@ -346,10 +339,16 @@ impl CaptureInput {
                 if plausible {
                     packet_start = start;
                 }
-                next_capture = None;
+            } else if timestamp
+                .capture
+                .duration_since(&expected)
+                .is_some_and(|gap| gap > CAPTURE_TIMESTAMP_TOLERANCE)
+            {
+                self.framer.reset();
             }
         }
-        self.next_capture = next_capture;
+        self.next_capture =
+            capture.and_then(|(start, callback)| Some((start.add(packet_duration)?, callback)));
 
         for (index, frame) in frames_in_packet.enumerate() {
             let sum = frame
@@ -1379,6 +1378,51 @@ mod tests {
     }
 
     #[test]
+    fn capture_detects_a_gap_after_an_unreliable_timestamp() {
+        for rate in [44_100, 48_000] {
+            for unreliable in [
+                capture_timestamp(36, 36),
+                capture_timestamp(3, 36),
+                capture_timestamp(0, 0),
+            ] {
+                let mut capture = CaptureInput::new(1, rate);
+                let queue = CaptureQueue::new();
+                let control = CaptureControl::default();
+                let time = |ms| control.started_at + Duration::from_millis(ms);
+                let first = (rate / 200) as usize;
+                let middle = (rate / 1000) as usize;
+                let rest = (rate / 100) as usize - first - middle;
+                control.update(PTT_MODE, PTT_MODE, time(10));
+                capture.packet(
+                    &vec![0.25f32; first],
+                    capture_timestamp(20, 35),
+                    time(35),
+                    &queue,
+                );
+                capture.packet(&vec![0.25f32; middle], unreliable, time(36), &queue);
+                control.update(PTT_PRESSED, PTT_PRESSED, time(80));
+                capture.packet(
+                    &vec![0.5f32; rest],
+                    capture_timestamp(140, 155),
+                    time(155),
+                    &queue,
+                );
+                assert!(queue.blocks.is_empty(), "joined samples across a gap");
+
+                capture.packet(
+                    &vec![0.5f32; first + middle],
+                    capture_timestamp(144, 159),
+                    time(159),
+                    &queue,
+                );
+                let block = queue.blocks.pop().unwrap();
+                assert_eq!(block.samples[1..], [16_384; BLOCK - 1]);
+                assert_eq!(control.blocked_prefix(&block, time(159)), 0);
+            }
+        }
+    }
+
+    #[test]
     fn continuous_capture_keeps_partial_audio_across_late_callbacks() {
         for rate in [44_100, 48_000] {
             let mut capture = CaptureInput::new(1, rate);
@@ -1417,7 +1461,12 @@ mod tests {
             let time = |ms| start + Duration::from_millis(ms);
             capture.packet(&[0.25f32; 144], capture_timestamp(20, 35), time(35), &queue);
             capture.packet(&[0.25f32; 144], unreliable, time(38), &queue);
-            capture.packet(&[0.25f32; 192], capture_timestamp(26, 41), time(41), &queue);
+            capture.packet(
+                &[0.25f32; 192],
+                capture_timestamp(26, 95),
+                time(120),
+                &queue,
+            );
 
             let block = queue
                 .blocks

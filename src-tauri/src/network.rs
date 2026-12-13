@@ -51,6 +51,8 @@ pub(crate) enum TransportEvent {
         phase: TransportSamplePhase,
         path: &'static str,
         rtt_ms: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        host_links: Option<Box<HostLinkSummary>>,
         quic_packets_sent: u64,
         quic_packets_lost: u64,
         quic_udp_payload_bytes_sent: u64,
@@ -173,18 +175,126 @@ fn selected_path(conn: &Connection) -> Option<(&'static str, Duration)> {
         .map(|path| (transport_label(path.remote_addr()), path.rtt()))
 }
 
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HostLinkSummary {
     pub(crate) direct: usize,
     pub(crate) relay: usize,
     pub(crate) unknown: usize,
+    pub(crate) queued_datagram_bytes: usize,
+    pub(crate) direct_max_rtt_ms: Option<f64>,
+    pub(crate) relay_max_rtt_ms: Option<f64>,
+    pub(crate) direct_send_kbps: Option<f64>,
+    pub(crate) relay_send_kbps: Option<f64>,
+    pub(crate) oldest_sample_age_ms: Option<u64>,
+    pub(crate) stale_links: usize,
+    pub(crate) sampled_relay_links: usize,
+    pub(crate) slow_relay_links: usize,
+    pub(crate) relay_pressure: bool,
+}
+
+const MAX_SAMPLE_AGE: Duration = TRANSPORT_SAMPLE_INTERVAL.saturating_mul(2);
+
+struct HostLinkSample {
+    at: Instant,
+    path: &'static str,
+    rtt_ms: Option<f64>,
+    baseline_ms: Option<f64>,
+    slow_since: Option<Instant>,
+    sent_bytes: u64,
+    send_kbps: Option<f64>,
     queued_datagram_bytes: usize,
 }
 
-struct HostLinkSample {
-    path: &'static str,
-    queued_datagram_bytes: usize,
+impl HostLinkSample {
+    fn new(
+        previous: Option<&Self>,
+        at: Instant,
+        path: &'static str,
+        rtt_ms: Option<f64>,
+        sent_bytes: u64,
+        queued_datagram_bytes: usize,
+    ) -> Self {
+        let mut sample = Self {
+            at,
+            path,
+            rtt_ms,
+            baseline_ms: rtt_ms,
+            slow_since: None,
+            sent_bytes,
+            send_kbps: None,
+            queued_datagram_bytes,
+        };
+        let Some(prev) = previous else { return sample };
+        let elapsed = at.saturating_duration_since(prev.at);
+        if path != prev.path
+            || elapsed.is_zero()
+            || elapsed > MAX_SAMPLE_AGE
+            || sent_bytes < prev.sent_bytes
+        {
+            return sample;
+        }
+        sample.send_kbps =
+            Some((sent_bytes - prev.sent_bytes) as f64 * 0.008 / elapsed.as_secs_f64());
+        if let (Some(rtt), Some(base)) = (rtt_ms, prev.baseline_ms) {
+            sample.baseline_ms = Some(base.min(rtt));
+            if path == "relay" && rtt > 500. && rtt - base >= 250. {
+                sample.slow_since = Some(prev.slow_since.unwrap_or(at));
+            }
+        }
+        sample
+    }
+}
+
+fn host_link_summary(links: &HashMap<u64, HostLinkSample>, now: Instant) -> HostLinkSummary {
+    let mut summary = HostLinkSummary::default();
+    for sample in links.values() {
+        let age = now.saturating_duration_since(sample.at);
+        summary.oldest_sample_age_ms = summary
+            .oldest_sample_age_ms
+            .max(Some(age.as_millis() as u64));
+        if age > MAX_SAMPLE_AGE {
+            summary.stale_links += 1;
+            summary.unknown += 1;
+            continue;
+        }
+        summary.queued_datagram_bytes += sample.queued_datagram_bytes;
+        let (max_rtt, rate) = match sample.path {
+            "direct" => {
+                summary.direct += 1;
+                (
+                    &mut summary.direct_max_rtt_ms,
+                    &mut summary.direct_send_kbps,
+                )
+            }
+            "relay" => {
+                summary.relay += 1;
+                if sample.send_kbps.is_some() && sample.rtt_ms.is_some() {
+                    summary.sampled_relay_links += 1;
+                }
+                // A nominal 2 s tick may arrive early. Even at the accelerated
+                // 50 ms test cadence, require sustained high RTT, not two spikes.
+                if sample.slow_since.is_some_and(|start| {
+                    sample.at.duration_since(start) >= Duration::from_millis(1500)
+                }) {
+                    summary.slow_relay_links += 1;
+                }
+                (&mut summary.relay_max_rtt_ms, &mut summary.relay_send_kbps)
+            }
+            _ => {
+                summary.unknown += 1;
+                continue;
+            }
+        };
+        if let Some(rtt) = sample.rtt_ms {
+            *max_rtt = Some(max_rtt.unwrap_or_default().max(rtt));
+        }
+        if let Some(kbps) = sample.send_kbps {
+            *rate = Some(rate.unwrap_or_default() + kbps);
+        }
+    }
+    summary.relay_pressure = summary.slow_relay_links >= 2;
+    summary
 }
 
 type HostLinks = Arc<Mutex<HashMap<u64, HostLinkSample>>>;
@@ -211,20 +321,24 @@ fn observe_transport(
             let quic = conn.stats();
             let free_datagram_space = conn.datagram_send_buffer_space();
             let queued_datagram_bytes = empty_datagram_space.saturating_sub(free_datagram_space);
-            if let Some(links) = &host_links {
+            let host_links = host_links.as_ref().map(|links| {
                 let mut links = links.lock().unwrap();
+                let now = Instant::now();
                 if matches!(phase, TransportSamplePhase::Final) {
                     links.remove(&link_id);
                 } else {
-                    links.insert(
-                        link_id,
-                        HostLinkSample {
-                            path,
-                            queued_datagram_bytes,
-                        },
+                    let sample = HostLinkSample::new(
+                        links.get(&link_id),
+                        now,
+                        path,
+                        rtt_ms,
+                        quic.udp_tx.bytes,
+                        queued_datagram_bytes,
                     );
+                    links.insert(link_id, sample);
                 }
-            }
+                Box::new(host_link_summary(&links, now))
+            });
             let (datagram_packets, datagram_bytes) = media.udp_datagram.sample();
             let (stream_queue_packets, stream_queue_bytes) = media.udp_stream_queue.sample();
             let (receive_packets, receive_bytes) = media.udp_receive.sample();
@@ -234,6 +348,7 @@ fn observe_transport(
                 phase,
                 path,
                 rtt_ms,
+                host_links,
                 quic_packets_sent: quic.sent_packets,
                 quic_packets_lost: quic.lost_packets,
                 quic_udp_payload_bytes_sent: quic.udp_tx.bytes,
@@ -282,9 +397,15 @@ fn observe_transport(
             tokio::select! {
                 biased;
                 _ = &mut closed => break,
-                _ = interval.tick() => sample(TransportSamplePhase::Periodic),
                 Some(event) = paths.next() => {
                     if let PathEvent::Selected { id, remote_addr, .. } = event {
+                        // Even a relay-to-relay change invalidates the baseline
+                        // and the byte delta spanning the old and new routes.
+                        if let Some(links) = &host_links {
+                            if let Some(link) = links.lock().unwrap().get_mut(&link_id) {
+                                link.path = "unknown";
+                            }
+                        }
                         diagnostics.record(Event::Transport(TransportEvent::SelectedPathChanged {
                             link_id,
                             role,
@@ -292,7 +413,12 @@ fn observe_transport(
                             rtt_ms: conn.rtt(id).map(|rtt| rtt.as_secs_f64() * 1000.0),
                         }));
                     }
-                }
+                    // A stream of path changes must not starve periodic sampling.
+                    if interval.tick().now_or_never().is_some() {
+                        sample(TransportSamplePhase::Periodic);
+                    }
+                },
+                _ = interval.tick() => sample(TransportSamplePhase::Periodic),
             }
         }
         sample(TransportSamplePhase::Final);
@@ -631,16 +757,7 @@ impl HostEndpoint {
         Ok(Self { ep, accept, links })
     }
     pub(crate) fn connection_summary(&self) -> HostLinkSummary {
-        let mut summary = HostLinkSummary::default();
-        for sample in self.links.lock().unwrap().values() {
-            match sample.path {
-                "direct" => summary.direct += 1,
-                "relay" => summary.relay += 1,
-                _ => summary.unknown += 1,
-            }
-            summary.queued_datagram_bytes += sample.queued_datagram_bytes;
-        }
-        summary
+        host_link_summary(&self.links.lock().unwrap(), Instant::now())
     }
     #[cfg(test)]
     pub fn id(&self) -> String {
@@ -1151,6 +1268,88 @@ impl Drop for GuestEndpoint {
 mod tests {
     use super::*;
     use iroh::endpoint::QuicTransportConfig;
+
+    #[test]
+    fn host_links_detect_sustained_relay_slowdown_even_with_empty_queues() {
+        let start = Instant::now();
+        let mut links = HashMap::new();
+        for (seconds, relay_rtt, expected_slow) in [
+            (0, [40.0_f64, 55.], 0),
+            (2, [600., 50.], 0),
+            (4, [700., 800.], 1),
+            (6, [900., 700.], 2),
+            (8, [65., 700.], 1),
+        ] {
+            let now = start + Duration::from_secs(seconds);
+            for (id, path, rtt) in [
+                (1, "relay", relay_rtt[0]),
+                (2, "relay", relay_rtt[1]),
+                (3, "direct", if seconds == 0 { 5. } else { 980. }),
+                (4, "relay", 850.), // Stable high baseline, not a new slowdown.
+            ] {
+                let sample = HostLinkSample::new(
+                    links.get(&id),
+                    now,
+                    path,
+                    Some(rtt),
+                    seconds * id * 1000,
+                    0,
+                );
+                links.insert(id, sample);
+            }
+            let summary = host_link_summary(&links, now);
+            assert_eq!(summary.queued_datagram_bytes, 0);
+            assert_eq!(summary.slow_relay_links, expected_slow);
+            assert_eq!(summary.relay_pressure, expected_slow >= 2);
+            if seconds == 0 {
+                assert_eq!(summary.sampled_relay_links, 0);
+                assert_eq!(summary.relay_send_kbps, None);
+            } else {
+                assert_eq!(summary.sampled_relay_links, 3);
+                assert_eq!(summary.direct_send_kbps, Some(24.));
+                assert_eq!(summary.relay_send_kbps, Some(56.));
+                assert_eq!(summary.direct_max_rtt_ms, Some(980.));
+                assert_eq!(summary.relay_max_rtt_ms, Some(relay_rtt[0].max(850.)));
+            }
+            if seconds == 6 {
+                let stale = host_link_summary(&links, now + Duration::from_secs(5));
+                assert_eq!(stale.oldest_sample_age_ms, Some(5000));
+                assert_eq!(stale.stale_links, 4);
+                assert_eq!(stale.slow_relay_links, 0);
+                assert!(!stale.relay_pressure);
+                assert_eq!(stale.relay_max_rtt_ms, None);
+                assert_eq!(stale.relay_send_kbps, None);
+            }
+        }
+    }
+
+    #[test]
+    fn host_links_reset_trends_on_switch_gap_or_counter_reset() {
+        let start = Instant::now();
+        let mut links = HashMap::from([(
+            1,
+            HostLinkSample::new(None, start, "relay", Some(50.), 100, 0),
+        )]);
+        for (ms, path, bytes) in [
+            (50, "relay", 200),
+            (100, "relay", 300), // Accelerated diagnostics must not count as two seconds.
+            (2000, "direct", 400),
+            (4000, "relay", 500),
+            (6000, "relay", 10),
+            (11000, "relay", 100),
+        ] {
+            let now = start + Duration::from_millis(ms);
+            let sample = HostLinkSample::new(links.get(&1), now, path, Some(750.), bytes, 123);
+            links.insert(1, sample);
+            let summary = host_link_summary(&links, now);
+            assert_eq!(summary.slow_relay_links, 0);
+            assert_eq!(summary.queued_datagram_bytes, 123);
+            if ms >= 2000 {
+                assert_eq!(summary.direct_send_kbps, None);
+                assert_eq!(summary.relay_send_kbps, None);
+            }
+        }
+    }
 
     pub(super) async fn recv_with_fault<T>(
         socket: &UdpSocket,

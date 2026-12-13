@@ -164,6 +164,7 @@ struct Mixer {
     peers: HashMap<String, PeerGain>,
     callback_samples: usize,
     last_playout_callback: Option<Instant>,
+    playout_cutoff: Option<Instant>,
     pcm_stats: PcmStats,
     pcm_residence: PcmResidenceWindow,
 }
@@ -203,7 +204,7 @@ impl Mixer {
         callback_samples: Option<usize>,
         mixed_at: Instant,
     ) {
-        let (limit, cutoff) = if let Some(callback_samples) = callback_samples {
+        let limit = if let Some(callback_samples) = callback_samples {
             // Allow for either device callback size when the request changes.
             let expected_interval = Duration::from_micros(
                 self.callback_samples.max(callback_samples) as u64 * 1_000_000 / u64::from(RATE),
@@ -227,10 +228,14 @@ impl Mixer {
             let max_age = NORMAL_PCM_MAX_AGE.max(Duration::from_micros(
                 (limit + BLOCK) as u64 * 1_000_000 / u64::from(RATE),
             ));
-            (limit, mixed_at.checked_sub(max_age))
+            self.playout_cutoff = mixed_at.checked_sub(max_age);
+            limit
         } else {
-            (usize::MAX, None)
+            // Only trim queue depth once. PCM can arrive between mix blocks,
+            // so apply the same age cutoff throughout this device callback.
+            usize::MAX
         };
+        let cutoff = self.playout_cutoff;
         output.fill(0.0);
         for track in self.tracks.values_mut() {
             let expired = cutoff.map_or(0, |cutoff| track.expired_samples(cutoff));
@@ -307,6 +312,7 @@ impl Mixer {
 
     fn begin_call(&mut self) {
         self.last_playout_callback = None;
+        self.playout_cutoff = None;
         self.pcm_stats = PcmStats::default();
         self.pcm_residence = PcmResidenceWindow::default();
     }
@@ -810,18 +816,9 @@ pub(crate) async fn join_microphone(
         ..Default::default()
     };
     #[cfg(test)]
-    let publish = if crate::scenario_tests::TEST_NARROW_AUDIO
-        .try_with(|&narrow| narrow)
-        .unwrap_or(false)
-    {
-        TrackPublishOptions {
-            audio_encoding: Some(livekit::options::AudioEncoding {
-                max_bitrate: 16_000,
-            }),
-            red: false,
-            ..publish
-        }
-    } else {
+    let publish = {
+        let mut publish = publish;
+        crate::scenario_tests::configure_test_encoder(&mut publish);
         publish
     };
     options
@@ -1368,6 +1365,33 @@ mod tests {
         assert_eq!(pcm.expired_samples_total, BLOCK as u64);
         assert!(pcm.max_enqueue_lock_wait_us >= 100_000);
         assert_eq!(mix.sample_pcm().max_enqueue_lock_wait_us, 0);
+    }
+
+    #[tokio::test]
+    async fn playout_checks_the_age_of_pcm_enqueued_between_mix_blocks() {
+        for (blocks, age_ms, expected, expired) in
+            [(2, 100, 4096, BLOCK), (2, 5, 2048, 0), (12, 110, 2048, 0)]
+        {
+            let mut mixer = Mixer::default();
+            let sid = add_track(&mut mixer, "one", VecDeque::new());
+            let mix = Mutex::new(mixer);
+            let mut played = 0.0;
+            audio::Playback::new(RATE).render(0..blocks * BLOCK, 1.0, &mix, |frame, sample| {
+                if frame == BLOCK - 1 {
+                    let start = mix.lock().unwrap().last_playout_callback.unwrap();
+                    let waiting_since = start - Duration::from_millis(age_ms);
+                    assert!(queue_decoded_pcm(&mix, &sid, &[2048; BLOCK], waiting_since));
+                    assert!(queue_decoded_pcm(&mix, &sid, &[4096; BLOCK], start));
+                }
+                if frame == BLOCK + 1 {
+                    played = sample;
+                }
+            });
+            assert_eq!(played, expected as f32 / 32768.0);
+            let pcm = mix.lock().unwrap().sample_pcm();
+            assert_eq!(pcm.expired_samples_total, expired as u64);
+            assert_eq!(pcm.trimmed_samples_total, expired as u64);
+        }
     }
 
     #[tokio::test]
