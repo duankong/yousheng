@@ -12,6 +12,7 @@ export function useUpdater(preferences: Ref<Preferences | undefined>, ready: Ref
   const available = ref<Update | null>(null)
   const status = ref('')
   const error = ref('')
+  const installError = ref('')
   let request = 0
 
   async function check(manual: boolean) {
@@ -19,6 +20,7 @@ export function useUpdater(preferences: Ref<Preferences | undefined>, ready: Ref
     const id = ++request
     checking.value = true
     error.value = ''
+    installError.value = ''
     status.value = ''
     try {
       const update = await invoke<Update | null>('check_update', { manual })
@@ -36,6 +38,7 @@ export function useUpdater(preferences: Ref<Preferences | undefined>, ready: Ref
     if (!preferences.value || saving.value || installing.value || value === enabled.value) return
     saving.value = true
     error.value = ''
+    installError.value = ''
     try {
       await invoke('set_auto_update', { enabled: value })
       preferences.value.autoUpdate = value
@@ -55,16 +58,17 @@ export function useUpdater(preferences: Ref<Preferences | undefined>, ready: Ref
     if (!update || installBlocked.value || checking.value || installing.value) return
     installing.value = true
     error.value = ''
+    installError.value = ''
     try {
       await invoke('install_update', { version: update.version, sessionId: sessionId() })
       status.value = '安装程序已启动'
       available.value = null
-    } catch (reason) { error.value = '安装更新失败：' + String(reason) }
+    } catch (reason) { installError.value = '安装更新失败：' + String(reason) }
     finally { installing.value = false }
   }
 
   watch(ready, initialized => { if (initialized && enabled.value) void check(false) })
-  return reactive({ enabled, saving, checking, installing, installBlocked, available, status, error, setEnabled, check, install })
+  return reactive({ enabled, saving, checking, installing, installBlocked, available, status, error, installError, setEnabled, check, install })
 }
 
 export type Updater = ReturnType<typeof useUpdater>

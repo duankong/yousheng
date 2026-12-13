@@ -6,7 +6,10 @@ export const audioGainLimits = { inputGain: 200, outputGain: 150 } as const
 type AudioGain = keyof typeof audioGainLimits
 const defaultPeer: PeerSettings = { volume: 100, muted: false }
 
-export function useAudioControls(preferences: Ref<Preferences | undefined>) {
+export function useAudioControls(
+  preferences: Ref<Preferences | undefined>,
+  onWriteFailure?: (message: string) => void,
+) {
   const current = computed(() => preferences.value?.audio)
   const pending = shallowRef<Partial<AudioSettings>>({})
   const applying = shallowRef<Partial<AudioSettings>>({})
@@ -15,12 +18,21 @@ export function useAudioControls(preferences: Ref<Preferences | undefined>) {
     if (audio) return { ...audio, ...applying.value, ...pending.value }
   })
   const writeErrors = reactive(new Map<keyof AudioSettings, string>())
-  const previewError = ref('')
-  const error = computed(() => writeErrors.values().next().value ?? previewError.value)
+  const writeError = computed(() => [...writeErrors.values()].at(-1) ?? '')
+  const speakerError = ref('')
+  const previewing = ref(false)
+  const canPreviewSpeaker = computed(() => {
+    const audio = current.value
+    return !!audio && !previewing.value && !audio.outputMuted && audio.outputGain > 0 &&
+      !audioPending('outputGain') && !audioPending('outputDevice') && !audioPending('outputMuted')
+  })
+  const error = computed(() => writeError.value || speakerError.value)
   const shortcutError = computed(() => preferences.value?.shortcutError ?? '')
   const monitoring = ref(false)
   const monitorError = ref('')
-  const peerChanges = reactive(new Map<string, PeerSettings>())
+  const peerChanges = reactive(new Map<string, { settings: PeerSettings; saved: Promise<void> }>())
+  const closeFailures = new Set<string>()
+  let closing: Promise<boolean> | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   let writing: Promise<boolean> | undefined
   let monitorQueue = Promise.resolve()
@@ -45,10 +57,18 @@ export function useAudioControls(preferences: Ref<Preferences | undefined>) {
             preferences.value.audio = { ...preferences.value.audio, ...patch }
             preferences.value.shortcutError = shortcutProblem
           }
-          for (const key of keys) writeErrors.delete(key)
+          for (const key of keys) {
+            writeErrors.delete(key)
+            closeFailures.delete(key)
+          }
         } catch (reason) {
           const message = '声音设置未应用：' + String(reason)
-          for (const key of keys) writeErrors.set(key, message)
+          for (const key of keys) {
+            writeErrors.delete(key)
+            writeErrors.set(key, message)
+            if (closing) closeFailures.add(key)
+          }
+          onWriteFailure?.(message)
         } finally { applying.value = {} }
       }
       return writeErrors.size === 0
@@ -75,6 +95,31 @@ export function useAudioControls(preferences: Ref<Preferences | undefined>) {
     return savePending(true)
   }
 
+  function hasPendingWrites() {
+    return !!writing || Object.keys(pending.value).length > 0 || peerChanges.size > 0
+  }
+
+  async function waitForWrites() {
+    try {
+      do {
+        const peers = Array.from(peerChanges.values(), change => change.saved)
+        await Promise.allSettled([flush(), ...peers])
+      } while (hasPendingWrites())
+      return closeFailures.size === 0
+    } finally {
+      closeFailures.clear()
+      closing = undefined
+    }
+  }
+
+  function flushForClose() {
+    return closing ??= waitForWrites()
+  }
+
+  function audioPending(key: keyof AudioSettings) {
+    return key in applying.value || key in pending.value
+  }
+
   function monitorMicrophone(active: boolean) {
     const revision = ++monitorRevision
     monitoring.value = false
@@ -95,8 +140,7 @@ export function useAudioControls(preferences: Ref<Preferences | undefined>) {
     if (!audio || audio[key] === value) return
     if (key === 'outputGain' || key === 'outputMuted' || key === 'outputDevice') {
       if (key === 'outputGain') speakerGainBefore ??= audio.outputGain
-      ++speakerRevision
-      previewError.value = ''
+      resetSpeakerPreview()
     }
     pending.value = { ...pending.value, [key]: value }
     // A sustained drag previews periodically. Pointer release and navigation flush immediately.
@@ -114,38 +158,77 @@ export function useAudioControls(preferences: Ref<Preferences | undefined>) {
     const revision = speakerRevision
     const audio = effective.value
     await flush()
-    const applied = current.value
     if (!audio || before === undefined || audio.outputGain === before ||
-        audio.outputGain === 0 || audio.outputMuted || revision !== speakerRevision ||
-        effective.value?.outputMuted || writeErrors.has(key) ||
-        applied?.outputGain !== audio.outputGain || applied.outputDevice !== audio.outputDevice) return
+        audio.outputMuted || revision !== speakerRevision || writeErrors.has(key) ||
+        current.value?.outputGain !== audio.outputGain || current.value.outputDevice !== audio.outputDevice) return
+    await previewSpeaker()
+  }
+
+  function resetSpeakerPreview() {
+    ++speakerRevision
+    previewing.value = false
+    speakerError.value = ''
+  }
+
+  async function previewSpeaker() {
+    const audio = current.value
+    if (!audio || !canPreviewSpeaker.value) return
+    const revision = ++speakerRevision
+    previewing.value = true
+    speakerError.value = ''
     try {
       await invoke('preview_speaker_volume', { gain: audio.outputGain })
     } catch (reason) {
-      if (revision === speakerRevision) previewError.value = '扬声器试听失败：' + String(reason)
+      if (revision === speakerRevision) speakerError.value = '扬声器试听失败：' + String(reason)
+    } finally {
+      if (revision === speakerRevision) previewing.value = false
     }
   }
 
   function peerSettings(id: string) {
-    return peerChanges.get(id) ?? preferences.value?.peers[id] ?? defaultPeer
+    return peerChanges.get(id)?.settings ?? preferences.value?.peers[id] ?? defaultPeer
   }
 
   function peerSaving(id: string) {
     return peerChanges.has(id)
   }
 
-  async function savePeer(id: string, settings: PeerSettings) {
-    if (!preferences.value || peerSaving(id)) return
-    peerChanges.set(id, settings)
+  async function drainPeer(id: string) {
+    const change = peerChanges.get(id)
+    if (!change) return
     try {
-      await invoke('set_peer', { id, ...settings })
-      if (preferences.value) preferences.value.peers[id] = settings
+      while (true) {
+        const settings = change.settings
+        try {
+          await invoke('set_peer', { id, ...settings })
+        } catch (reason) {
+          if (change.settings !== settings) continue
+          if (closing) closeFailures.add(`peer:${id}`)
+          throw reason
+        }
+        closeFailures.delete(`peer:${id}`)
+        if (preferences.value) preferences.value.peers[id] = settings
+        if (change.settings.volume === settings.volume && change.settings.muted === settings.muted) return
+      }
     } finally { peerChanges.delete(id) }
+  }
+
+  function savePeer(id: string, settings: PeerSettings) {
+    if (!preferences.value) return Promise.resolve()
+    const change = peerChanges.get(id)
+    if (change) {
+      change.settings = { ...settings }
+      return change.saved
+    }
+    const saved = Promise.resolve().then(() => drainPeer(id))
+    peerChanges.set(id, { settings: { ...settings }, saved })
+    return saved
   }
 
   return reactive({
     current, effective, error, shortcutError, monitoring, monitorError, monitorMicrophone,
-    change, flush, finishGain, peerSettings, peerSaving, savePeer,
+    change, flush, flushForClose, hasPendingWrites, finishGain, audioPending, peerSettings, peerSaving, savePeer,
+    writeError, speakerError, canPreviewSpeaker, previewSpeaker, resetSpeakerPreview,
   })
 }
 

@@ -11,11 +11,11 @@ const compiled = transpileModule(source, {
   compilerOptions: { module: ModuleKind.CommonJS, target: ScriptTarget.ES2022 },
 }).outputText
 
-function audioControls(shortcutError) {
+function audioControls(shortcutError, onWriteFailure) {
   const calls = []
   let timer
-  const preferences = vue.ref({ shortcutError, audio: {
-    inputGain: 100, outputGain: 100, outputMuted: false, outputDevice: '',
+  const preferences = vue.ref({ shortcutError, peers: {}, audio: {
+    inputGain: 100, muted: false, outputGain: 100, outputMuted: false, outputDevice: '',
   } })
   const exports = {}
   const ipc = {
@@ -30,8 +30,167 @@ function audioControls(shortcutError) {
     if (name === '@tauri-apps/api/core') return ipc
     return require(name)
   }, exports, callback => { timer = callback; return 1 }, () => { timer = undefined })
-  return { controls: exports.useAudioControls(preferences), preferences, calls, tick: () => timer() }
+  return { controls: exports.useAudioControls(preferences, onWriteFailure), preferences, calls, tick: () => timer() }
 }
+
+test('each write failure is reported and the latest unresolved key takes precedence', async () => {
+  const messages = []
+  const { controls, calls } = audioControls(undefined, message => messages.push(message))
+  async function fail(key, value, reason) {
+    controls.change(key, value)
+    const saved = controls.flush()
+    await setImmediate()
+    calls.at(-1).reject(reason)
+    assert.equal(await saved, false)
+    assert.equal(controls.writeError, '声音设置未应用：' + reason)
+  }
+  await fail('outputDevice', 'headset', 'device failed')
+  await fail('muted', true, 'mute failed')
+  await fail('muted', true, 'mute failed')
+  await fail('outputDevice', 'headset', 'device retry failed')
+  assert.deepEqual(messages, [
+    '声音设置未应用：device failed', '声音设置未应用：mute failed',
+    '声音设置未应用：mute failed', '声音设置未应用：device retry failed',
+  ])
+  controls.change('outputDevice', 'headset')
+  const retry = controls.flush()
+  await setImmediate()
+  calls.at(-1).resolve()
+  assert.equal(await retry, false)
+  assert.equal(controls.writeError, '声音设置未应用：mute failed')
+  assert.equal(controls.effective.muted, false)
+  assert.equal(await controls.flush(), true)
+})
+
+test('closing flushes a drag and waits for coalesced retries and newly added writes', async () => {
+  const { controls, calls } = audioControls()
+  controls.change('outputGain', 110, true)
+  assert.equal(controls.hasPendingWrites(), true)
+  const closing = controls.flushForClose()
+  await setImmediate()
+  assert.equal(calls[0].args.audio.outputGain, 110)
+  controls.change('outputGain', 120, true)
+  const saved = controls.savePeer('one', { volume: 110, muted: false })
+  calls[0].reject('superseded audio')
+  await setImmediate()
+  assert.equal(calls[2].args.audio.outputGain, 120)
+  controls.savePeer('one', { volume: 115, muted: true })
+  calls[1].reject('superseded peer')
+  calls[2].resolve()
+  await setImmediate()
+  assert.deepEqual(calls[3].args, { id: 'one', volume: 115, muted: true })
+  controls.change('inputGain', 130, true)
+  calls[3].resolve()
+  await saved
+  await setImmediate()
+  assert.equal(calls[4].args.audio.inputGain, 130)
+  assert.equal(controls.hasPendingWrites(), true)
+  calls[4].resolve()
+  assert.equal(await closing, true)
+  assert.equal(controls.hasPendingWrites(), false)
+})
+
+test('closing catches a late peer failure even when it settles before a slower peer', async () => {
+  const { controls, calls } = audioControls()
+  const slow = controls.savePeer('slow', { volume: 120, muted: false })
+  const closing = controls.flushForClose()
+  let done = false
+  closing.then(() => { done = true })
+  await setImmediate()
+  const fast = controls.savePeer('fast', { volume: 50, muted: true })
+  await setImmediate()
+  calls[1].reject(new Error('peer failed'))
+  await assert.rejects(fast, /peer failed/)
+  await setImmediate()
+  assert.equal(done, false)
+  calls[0].resolve()
+  await slow
+  assert.equal(await closing, false)
+  assert.equal(controls.hasPendingWrites(), false)
+  assert.equal(await controls.flushForClose(), true)
+})
+
+test('a failed drag blocks only this close and an old error cannot block a new save', async () => {
+  const { controls, calls } = audioControls()
+  controls.change('inputGain', 110, true)
+  const closing = controls.flushForClose()
+  await setImmediate()
+  calls[0].reject('gain failed')
+  assert.equal(await closing, false)
+  assert.equal(controls.effective.inputGain, 100)
+  assert.equal(await controls.flushForClose(), true)
+  controls.change('muted', true)
+  const retry = controls.flushForClose()
+  await setImmediate()
+  calls[1].resolve()
+  assert.equal(await retry, true)
+  assert.match(controls.writeError, /gain failed/)
+})
+
+test('undoing a pending mute stays busy until the last write settles', async () => {
+  const { controls, calls } = audioControls()
+  controls.change('muted', true)
+  await setImmediate()
+  assert.equal(controls.current.muted, false)
+  assert.equal(controls.audioPending('muted'), true)
+  controls.change('muted', false)
+  const saved = controls.flush()
+  assert.equal(controls.effective.muted, false)
+  assert.equal(controls.audioPending('muted'), true)
+  calls[0].resolve()
+  await setImmediate()
+  assert.equal(controls.current.muted, true)
+  assert.equal(calls[1].args.audio.muted, false)
+  assert.equal(controls.audioPending('muted'), true)
+  calls[1].reject(new Error('unmute failed'))
+  assert.equal(await saved, false)
+  assert.equal(controls.audioPending('muted'), false)
+  assert.equal(controls.effective.muted, true)
+})
+
+test('peer saves coalesce per member while the confirmed status follows acknowledgements', async () => {
+  const { controls, preferences, calls } = audioControls()
+  const first = controls.savePeer('one', { volume: 101, muted: false })
+  await setImmediate()
+  controls.savePeer('one', { volume: 102, muted: false })
+  const last = controls.savePeer('one', { volume: 103, muted: true })
+  const other = controls.savePeer('two', { volume: 80, muted: true })
+  await setImmediate()
+  assert.equal(calls.length, 2)
+  assert.equal(controls.peerSaving('one'), true)
+  assert.deepEqual(controls.peerSettings('one'), { volume: 103, muted: true })
+  assert.deepEqual(preferences.value.peers, {})
+  calls[1].resolve()
+  await other
+  assert.equal(controls.peerSaving('two'), false)
+  assert.equal(preferences.value.peers.two.muted, true)
+  calls[0].resolve()
+  await setImmediate()
+  assert.deepEqual(preferences.value.peers.one, { volume: 101, muted: false })
+  assert.deepEqual(calls[2].args, { id: 'one', volume: 103, muted: true })
+  calls[2].resolve()
+  await Promise.all([first, last])
+  assert.equal(controls.peerSaving('one'), false)
+  assert.deepEqual(preferences.value.peers.one, { volume: 103, muted: true })
+})
+
+test('a failed peer save retries newer edits and rolls back only a final failure', async () => {
+  const { controls, calls } = audioControls()
+  const saved = controls.savePeer('one', { volume: 110, muted: false })
+  await setImmediate()
+  controls.savePeer('one', { volume: 112, muted: true })
+  calls[0].reject(new Error('superseded'))
+  await setImmediate()
+  assert.deepEqual(calls[1].args, { id: 'one', volume: 112, muted: true })
+  calls[1].resolve()
+  await saved
+  const retry = controls.savePeer('one', { volume: 115, muted: false })
+  await setImmediate()
+  calls[2].reject(new Error('last write failed'))
+  await assert.rejects(retry, /last write failed/)
+  assert.deepEqual(controls.peerSettings('one'), { volume: 112, muted: true })
+  assert.equal(controls.peerSaving('one'), false)
+})
 
 test('ordinary audio saves preserve the shortcut error returned by the backend', async () => {
   const { controls, preferences, calls } = audioControls('shortcut unavailable')
@@ -264,4 +423,49 @@ test('switching output invalidates a late failure from an older preview', async 
   calls[1].reject(new Error('preview failed'))
   await preview
   assert.equal(controls.error, '')
+})
+
+test('a manual retry clears the automatic preview failure without duplicating playback', async () => {
+  const { controls, calls } = audioControls()
+  controls.change('outputGain', 120, true)
+  const automatic = controls.finishGain('outputGain')
+  await setImmediate()
+  calls[0].resolve()
+  await setImmediate()
+  calls[1].reject(new Error('temporary preview failure'))
+  await automatic
+  assert.match(controls.error, /temporary preview failure/)
+  const retry = controls.previewSpeaker()
+  await controls.previewSpeaker()
+  assert.equal(controls.canPreviewSpeaker, false)
+  assert.equal(calls.length, 3)
+  assert.deepEqual(calls[2].args, { gain: 120 })
+  calls[2].resolve()
+  await retry
+  assert.equal(controls.error, '')
+  assert.equal(controls.canPreviewSpeaker, true)
+})
+
+test('closing the preview ignores a late failure and leaves a new preview in progress', async () => {
+  const { controls, calls } = audioControls()
+  const first = controls.previewSpeaker()
+  controls.resetSpeakerPreview()
+  const latest = controls.previewSpeaker()
+  calls[0].reject(new Error('previous page'))
+  await first
+  assert.equal(controls.speakerError, '')
+  assert.equal(controls.canPreviewSpeaker, false)
+  calls[1].reject(new Error('current page'))
+  await latest
+  assert.match(controls.speakerError, /current page/)
+  controls.change('outputMuted', true)
+  await setImmediate()
+  controls.change('outputMuted', false)
+  assert.equal(controls.canPreviewSpeaker, false)
+  assert.equal(controls.speakerError, '')
+  calls[2].resolve()
+  await setImmediate()
+  calls[3].resolve()
+  await controls.flush()
+  assert.equal(controls.canPreviewSpeaker, true)
 })

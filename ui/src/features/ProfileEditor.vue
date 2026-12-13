@@ -7,7 +7,7 @@ import Dialog from './Dialog.vue'
 import PlayerAvatar from './PlayerAvatar.vue'
 
 const props = defineProps<{ preferences: Preferences; firstRun?: boolean }>()
-const emit = defineEmits<{ saved: [profile: ProfileUpdate]; close: [] }>()
+const emit = defineEmits<{ saved: [profile: ProfileUpdate]; close: []; quit: [] }>()
 const nickname = ref(props.preferences.nickname)
 const avatar = ref(props.preferences.avatar ?? '')
 const picker = ref<HTMLInputElement>()
@@ -96,13 +96,17 @@ async function save() {
         </div>
         <input ref="picker" type="file" hidden accept="image/jpeg,image/png,image/webp" aria-label="头像图片" @change="choose" />
       </div>
-      <label class="field">玩家昵称
-        <input v-model="nickname" type="text" autofocus autocomplete="nickname" placeholder="输入队友看到的名字" required :disabled="saving" aria-describedby="nickname-hint" />
-      </label>
-      <small id="nickname-hint" class="nickname-hint" :class="{ invalid: characterCount > 32 }">1–32 个字符</small>
+      <div class="field">
+        <div class="nickname-label">
+          <label for="player-nickname">玩家昵称</label>
+          <small id="nickname-hint" :class="{ invalid: characterCount > 32 }">{{ characterCount }} / 32</small>
+        </div>
+        <input id="player-nickname" v-model="nickname" type="text" autofocus autocomplete="nickname" placeholder="输入队友看到的名字" required :disabled="saving" aria-describedby="nickname-hint" :aria-invalid="nickname.length > 0 && !nameValid" />
+      </div>
       <p v-if="error" class="form-error" role="alert">{{ error }}</p>
       <footer class="dialog-actions">
-        <button v-if="!firstRun" class="button" type="button" :disabled="saving" @click="emit('close')">取消</button>
+        <button v-if="firstRun" class="button secondary" type="button" :disabled="saving" @click="emit('quit')">退出</button>
+        <button v-else class="button secondary" type="button" :disabled="saving" @click="emit('close')">取消</button>
         <button class="button primary" :disabled="!nameValid || processing || saving">{{ saving ? '正在保存…' : (firstRun ? '保存并继续' : '保存') }}</button>
       </footer>
     </form>
@@ -110,14 +114,55 @@ async function save() {
 </template>
 
 <style scoped>
-.portrait-row { display: flex; align-items: center; gap: 16px; margin: 20px 0; }
-.portrait-button { padding: 0; border: 0; border-radius: 18px; background: transparent; position: relative; }
-.portrait-preview { width: 68px; height: 68px; border-radius: 18px; font-size: 24px; }
-.portrait-preview :deep(svg) { width: 28px; height: 28px; }
-.portrait-camera { position: absolute; right: -3px; bottom: -3px; display: grid; place-items: center; width: 24px; height: 24px; background: white; border: 1px solid var(--line); border-radius: 50%; color: var(--accent); }
-.portrait-camera svg { width: 14px; height: 14px; }
-.portrait-actions { display: grid; justify-items: start; gap: 6px; }
-.reset-portrait, .nickname-hint { color: var(--muted); }
-.nickname-hint { display: block; margin-top: -6px; font-size: 12px; }
-.nickname-hint.invalid { color: var(--danger); }
+.portrait-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  margin: 24px 0;
+}
+.portrait-button {
+  position: relative;
+  padding: 0;
+  border-radius: 50%;
+  transition: transform .24s var(--spring);
+}
+.portrait-button:active:not(:disabled) { transform: scale(.96); }
+.portrait-preview {
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px white, 0 3px 10px #14314d1c;
+}
+.portrait-preview :deep(svg) { width: 29px; height: 29px; }
+.portrait-camera {
+  position: absolute;
+  right: -3px;
+  bottom: -2px;
+  display: grid;
+  place-items: center;
+  width: 25px;
+  height: 25px;
+  background: white;
+  box-shadow: 0 1px 5px #173a5626;
+  border-radius: 50%;
+  color: var(--accent-text);
+  transition: transform .24s var(--spring);
+}
+.portrait-button:hover:not(:disabled) .portrait-camera { transform: scale(1.1); }
+.portrait-camera svg { width: 15px; height: 15px; }
+.portrait-actions { display: grid; justify-items: start; }
+.portrait-actions button {
+  padding: 5px 0;
+  color: var(--accent-text);
+  font-size: 13px;
+}
+.portrait-actions button:hover:not(:disabled) { text-decoration: underline; }
+.portrait-actions .reset-portrait, .nickname-label small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.nickname-label { display: flex; align-items: baseline; justify-content: space-between; }
+.nickname-label small { font-variant-numeric: tabular-nums; font-weight: 400; }
+.nickname-label .invalid { color: var(--danger); }
 </style>
