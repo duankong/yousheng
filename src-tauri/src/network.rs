@@ -547,7 +547,7 @@ impl<T> Flows<T> {
         *last = Instant::now();
         Some(value)
     }
-    fn insert(&mut self, id: u16, value: T) {
+    fn insert(&mut self, id: u16, value: T) -> &T {
         if self.0.len() >= MAX_FLOWS && !self.0.contains_key(&id) {
             if let Some(old) = self
                 .0
@@ -558,7 +558,8 @@ impl<T> Flows<T> {
                 self.0.remove(&old);
             }
         }
-        self.0.insert(id, (Instant::now(), value));
+        let entry = self.0.entry(id).insert_entry((Instant::now(), value));
+        &entry.into_mut().1
     }
 }
 
@@ -882,8 +883,8 @@ async fn run_host(
                 continue;
             }
             let id = u16::from_be_bytes([packet[0], packet[1]]);
-            let socket = if let Some(flow) = flows.get(id) {
-                flow.socket.clone()
+            let flow = if let Some(flow) = flows.get(id) {
+                flow
             } else {
                 let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
                     continue;
@@ -891,16 +892,13 @@ async fn run_host(
                 if socket.connect(media).await.is_err() {
                     continue;
                 }
-                let flow = HostFlow::start(socket, outgoing.clone(), id);
-                let socket = flow.socket.clone();
-                flows.insert(id, flow);
-                socket
+                flows.insert(id, HostFlow::start(socket, outgoing.clone(), id))
             };
             #[cfg(test)]
             crate::scenario_tests::rtp_trace::packet("sfu-in", peer, id, &packet[2..]);
             let payload = &packet[2..];
             media_counters
-                .forward_to_local_udp(payload.len(), socket.send(payload))
+                .forward_to_local_udp(payload.len(), flow.socket.send(payload))
                 .await;
         }
     }

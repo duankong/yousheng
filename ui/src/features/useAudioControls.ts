@@ -11,8 +11,8 @@ export function useAudioControls(
   onWriteFailure?: (message: string) => void,
 ) {
   const current = computed(() => preferences.value?.audio)
-  const pending = shallowRef<Partial<AudioSettings>>({})
-  const applying = shallowRef<Partial<AudioSettings>>({})
+  const pending = shallowRef<Partial<AudioSettings>>()
+  const applying = shallowRef<Partial<AudioSettings>>()
   const effective = computed(() => {
     const audio = current.value
     if (audio) return { ...audio, ...applying.value, ...pending.value }
@@ -43,10 +43,10 @@ export function useAudioControls(
 
   async function drain() {
     try {
-      while (!timer && Object.keys(pending.value).length) {
+      while (!timer && pending.value) {
         const patch = pending.value
         const keys = Object.keys(patch) as (keyof AudioSettings)[]
-        pending.value = {}
+        pending.value = undefined
         applying.value = patch
         try {
           const prefs = preferences.value
@@ -69,7 +69,7 @@ export function useAudioControls(
             if (closing) closeFailures.add(key)
           }
           onWriteFailure?.(message)
-        } finally { applying.value = {} }
+        } finally { applying.value = undefined }
       }
       return writeErrors.size === 0
     } finally {
@@ -81,14 +81,9 @@ export function useAudioControls(
   function savePending(immediate: boolean): Promise<boolean> {
     clearTimeout(timer)
     timer = undefined
-    if (writing) {
-      if (immediate) flushRequested = true
-      return writing
-    }
-    if (!Object.keys(pending.value).length) return Promise.resolve(true)
-    flushRequested = immediate
-    writing = Promise.resolve().then(drain)
-    return writing
+    if (!writing && !pending.value) return Promise.resolve(true)
+    flushRequested ||= immediate
+    return writing ??= Promise.resolve().then(drain)
   }
 
   function flush() {
@@ -96,7 +91,7 @@ export function useAudioControls(
   }
 
   function hasPendingWrites() {
-    return !!writing || Object.keys(pending.value).length > 0 || peerChanges.size > 0
+    return !!writing || !!pending.value || peerChanges.size > 0
   }
 
   async function waitForWrites() {
@@ -117,7 +112,7 @@ export function useAudioControls(
   }
 
   function audioPending(key: keyof AudioSettings) {
-    return key in applying.value || key in pending.value
+    return applying.value?.[key] !== undefined || pending.value?.[key] !== undefined
   }
 
   function monitorMicrophone(active: boolean) {

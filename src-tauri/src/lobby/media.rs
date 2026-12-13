@@ -1,4 +1,5 @@
 use super::{Config, Core, Membership, Shared};
+use crate::ice::local_signal;
 use axum::{
     extract::{
         ws::{rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade},
@@ -375,13 +376,11 @@ async fn bridge(
                 }
                 frame = up.next() => {
                     let frame = match frame {
-                        Some(Ok(Frame::Binary(v))) => {
-                            match crate::ice::local_signal(&v, playback) {
-                                Ok(Some(bytes)) => Message::Binary(bytes.into()),
-                                Ok(None) => continue,
-                                Err(_) => break,
-                            }
-                        }
+                        Some(Ok(Frame::Binary(bytes))) => match local_signal(bytes, playback) {
+                            Ok(Some(bytes)) => Message::Binary(bytes),
+                            Ok(None) => continue,
+                            Err(_) => break,
+                        },
                         Some(Ok(Frame::Text(v))) => Message::Text(v.to_string().into()),
                         Some(Ok(Frame::Ping(_) | Frame::Pong(_))) => continue,
                         _ => break,

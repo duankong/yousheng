@@ -389,9 +389,20 @@ struct StreamState {
     changed: Notify,
     call_changed: Option<Arc<Notify>>,
     preview: Option<AppHandle>,
+    output_failed: AtomicBool,
+    speaker_preview: AtomicU32,
 }
 
 impl StreamState {
+    fn request_speaker(&self, gain: f32) -> bool {
+        if !self.active() || self.output_failed.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.speaker_preview
+            .store(gain.to_bits(), Ordering::Relaxed);
+        true
+    }
+
     fn callback(&self, stream: u8) {
         self.callbacks.fetch_or(stream, Ordering::Release);
         self.changed.notify_one();
@@ -566,7 +577,7 @@ fn play<T: SizedSample + FromSample<f32>>(
     config: &cpal::StreamConfig,
     mix: Arc<Mutex<Mixer>>,
     control: Arc<CaptureControl>,
-    speaker: Arc<SpeakerControl>,
+    state: Arc<StreamState>,
     reference: Arc<ArrayQueue<ReferenceBlock>>,
     timing: Arc<PlaybackTiming>,
     err: ErrorCallback,
@@ -588,10 +599,10 @@ where
             let callback_at = Instant::now();
             priority.enter();
             if first {
-                speaker.state.callback(OUTPUT_READY);
+                state.callback(OUTPUT_READY);
                 first = false;
             }
-            if !speaker.state.active() {
+            if !state.active() {
                 buffer.fill(T::EQUILIBRIUM);
                 return;
             }
@@ -609,7 +620,7 @@ where
                 None
             };
             let master = control.playback_gain();
-            let requested = speaker.preview.swap(0, Ordering::Relaxed);
+            let requested = state.speaker_preview.swap(0, Ordering::Relaxed);
             if requested != 0 && requested == master.to_bits() {
                 tone.start(master);
             }
@@ -657,11 +668,6 @@ where
     )
 }
 
-struct SpeakerOutput {
-    stream: cpal::Stream,
-    control: Arc<SpeakerControl>,
-}
-
 #[derive(Clone)]
 pub(super) struct CallAudio {
     pub(super) source: NativeAudioSource,
@@ -669,27 +675,10 @@ pub(super) struct CallAudio {
     pub(super) playback_timing: Arc<PlaybackTiming>,
 }
 
-#[derive(Default)]
-struct SpeakerControl {
-    state: Arc<StreamState>,
-    failed: AtomicBool,
-    preview: AtomicU32,
-}
-
-impl SpeakerControl {
-    fn request(&self, gain: f32) -> bool {
-        if !self.state.active() || self.failed.load(Ordering::Relaxed) {
-            return false;
-        }
-        self.preview.store(gain.to_bits(), Ordering::Relaxed);
-        true
-    }
-}
-
 pub(super) struct AudioIo {
     worker: Task,
     input: cpal::Stream,
-    output: Option<SpeakerOutput>,
+    output: Option<cpal::Stream>,
     state: Arc<StreamState>,
 }
 
@@ -699,7 +688,7 @@ pub(super) struct PreparedAudioIo {
     control: Arc<CaptureControl>,
     call: Option<CallAudio>,
     input: cpal::Stream,
-    output: Option<SpeakerOutput>,
+    output: Option<cpal::Stream>,
     capture: Arc<CaptureQueue>,
     reference: Arc<ArrayQueue<ReferenceBlock>>,
     state: Arc<StreamState>,
@@ -735,9 +724,7 @@ impl AudioIo {
     }
 
     pub(super) fn preview_speaker(&self, gain: f32) -> bool {
-        self.output
-            .as_ref()
-            .is_some_and(|output| output.control.request(gain))
+        self.output.is_some() && self.state.request_speaker(gain)
     }
 
     pub(super) fn deactivate(&self) {
@@ -790,15 +777,11 @@ impl PreparedAudioIo {
         })?;
         let output = if let Some(call) = &call {
             let output = devices::select(&prefs.output_device, false)?;
-            let speaker = Arc::new(SpeakerControl {
-                state: state.clone(),
-                ..Default::default()
-            });
             let stream = devices::open_stream(&output, false, |format| {
-                let reported = speaker.clone();
+                let reported = state.clone();
                 let mut mark_failed = error_handler(&state, "扬声器");
                 let error: ErrorCallback = Box::new(move |error| {
-                    reported.failed.store(true, Ordering::Relaxed);
+                    reported.output_failed.store(true, Ordering::Relaxed);
                     mark_failed(error);
                 });
                 build_stream!(
@@ -808,16 +791,13 @@ impl PreparedAudioIo {
                     &format.config(),
                     mix.clone(),
                     control.clone(),
-                    speaker.clone(),
+                    state.clone(),
                     reference.clone(),
                     call.playback_timing.clone(),
                     error
                 )
             })?;
-            Some(SpeakerOutput {
-                stream,
-                control: speaker,
-            })
+            Some(stream)
         } else {
             None
         };
@@ -837,7 +817,6 @@ impl PreparedAudioIo {
     pub(super) fn start(&self) -> Result<(), String> {
         if let Some(output) = &self.output {
             output
-                .stream
                 .play()
                 .map_err(|e| format!("无法启动播放设备：{e}"))?;
         }
@@ -1089,11 +1068,11 @@ mod tests {
 
     #[test]
     fn a_stopped_call_output_rejects_speaker_preview() {
-        let output = SpeakerControl::default();
-        output.state.set_active(true);
-        assert!(output.request(1.0));
-        output.state.set_active(false);
-        assert!(!output.request(1.0));
+        let state = StreamState::default();
+        state.set_active(true);
+        assert!(state.request_speaker(1.0));
+        state.set_active(false);
+        assert!(!state.request_speaker(1.0));
     }
 
     #[tokio::test]
@@ -1151,14 +1130,17 @@ mod tests {
 
     #[test]
     fn failed_output_rejects_speaker_preview_requests() {
-        let output = SpeakerControl::default();
-        output.state.set_active(true);
-        assert!(output.request(0.5));
-        assert_eq!(output.preview.swap(0, Ordering::Relaxed), 0.5f32.to_bits());
+        let state = StreamState::default();
+        state.set_active(true);
+        assert!(state.request_speaker(0.5));
+        assert_eq!(
+            state.speaker_preview.swap(0, Ordering::Relaxed),
+            0.5f32.to_bits()
+        );
 
-        output.failed.store(true, Ordering::Relaxed);
-        assert!(!output.request(0.5));
-        assert_eq!(output.preview.load(Ordering::Relaxed), 0);
+        state.output_failed.store(true, Ordering::Relaxed);
+        assert!(!state.request_speaker(0.5));
+        assert_eq!(state.speaker_preview.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -1170,8 +1152,8 @@ mod tests {
         let device = devices::select("", false).unwrap();
         let mix = Arc::new(Mutex::new(Mixer::default()));
         let control = Arc::new(CaptureControl::default());
-        let speaker = Arc::new(SpeakerControl::default());
-        speaker.state.set_active(true);
+        let state = Arc::new(StreamState::default());
+        state.set_active(true);
         let reference = Arc::new(ArrayQueue::new(REFERENCE_QUEUE_BLOCKS));
         let timing = Arc::new(PlaybackTiming::default());
         let stream = devices::open_stream(&device, false, |format| {
@@ -1182,7 +1164,7 @@ mod tests {
                 &format.config(),
                 mix.clone(),
                 control.clone(),
-                speaker.clone(),
+                state.clone(),
                 reference.clone(),
                 timing.clone(),
                 Box::new(|error| eprintln!("playback probe: {error}"))

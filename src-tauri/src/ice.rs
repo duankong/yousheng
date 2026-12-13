@@ -1,5 +1,6 @@
 //! WebRTC connects to the local SFU or guest UDP forwarder. Iroh handles the
 //! internet hop, so neither WebRTC endpoint needs public STUN/TURN discovery.
+use bytes::Bytes;
 use livekit_protocol::{signal_response::Message, SignalResponse};
 use prost::Message as _;
 use std::net::SocketAddrV4;
@@ -24,15 +25,12 @@ fn candidate(line: &str, target: SocketAddrV4) -> Option<String> {
     Some(fields.join(" "))
 }
 
-pub fn local_signal(bytes: &[u8], target: Option<SocketAddrV4>) -> Result<Option<Vec<u8>>, String> {
-    let mut signal = SignalResponse::decode(bytes).map_err(|e| e.to_string())?;
-    match &mut signal.message {
-        Some(Message::Join(join)) => join.ice_servers.clear(),
-        Some(Message::Reconnect(reconnect)) => reconnect.ice_servers.clear(),
-        Some(Message::Offer(desc) | Message::Answer(desc)) => {
-            let Some(target) = target else {
-                return Ok(Some(bytes.to_vec()));
-            };
+pub fn local_signal(bytes: Bytes, target: Option<SocketAddrV4>) -> Result<Option<Bytes>, String> {
+    let mut signal = SignalResponse::decode(bytes.as_ref()).map_err(|e| e.to_string())?;
+    match (&mut signal.message, target) {
+        (Some(Message::Join(join)), _) => join.ice_servers.clear(),
+        (Some(Message::Reconnect(reconnect)), _) => reconnect.ice_servers.clear(),
+        (Some(Message::Offer(desc) | Message::Answer(desc)), Some(target)) => {
             let mut lines = Vec::new();
             for line in desc.sdp.lines() {
                 if let Some(raw) = line.strip_prefix("a=candidate:") {
@@ -45,10 +43,7 @@ pub fn local_signal(bytes: &[u8], target: Option<SocketAddrV4>) -> Result<Option
             }
             desc.sdp = lines.join("\r\n") + "\r\n";
         }
-        Some(Message::Trickle(trickle)) if !trickle.candidate_init.is_empty() => {
-            let Some(target) = target else {
-                return Ok(Some(bytes.to_vec()));
-            };
+        (Some(Message::Trickle(trickle)), Some(target)) if !trickle.candidate_init.is_empty() => {
             let mut json: serde_json::Value =
                 serde_json::from_str(&trickle.candidate_init).map_err(|e| e.to_string())?;
             if let Some(line) = json["candidate"].as_str().filter(|s| !s.is_empty()) {
@@ -59,9 +54,9 @@ pub fn local_signal(bytes: &[u8], target: Option<SocketAddrV4>) -> Result<Option
                 trickle.candidate_init = json.to_string();
             }
         }
-        _ => return Ok(Some(bytes.to_vec())),
+        _ => return Ok(Some(bytes)),
     }
-    Ok(Some(signal.encode_to_vec()))
+    Ok(Some(signal.encode_to_vec().into()))
 }
 
 #[cfg(test)]
@@ -69,9 +64,9 @@ mod tests {
     use super::*;
     #[test]
     fn drops_unreachable_tcp_trickle_and_preserves_end_of_candidates() {
-        assert!(local_signal(&[0xff], None).is_err());
+        assert!(local_signal(Bytes::from_static(&[0xff]), None).is_err());
         let target = "127.0.0.1:5000".parse().unwrap();
-        let encode = |line: &str| {
+        let encode = |line: &str| -> Bytes {
             SignalResponse {
                 message: Some(Message::Trickle(livekit_protocol::TrickleRequest {
                     candidate_init: serde_json::json!({"candidate":line,"sdpMid":"0"}).to_string(),
@@ -80,15 +75,16 @@ mod tests {
                 ..Default::default()
             }
             .encode_to_vec()
+            .into()
         };
         assert!(local_signal(
-            &encode("candidate:2 1 tcp 1 192.0.2.5 7881 typ host"),
+            encode("candidate:2 1 tcp 1 192.0.2.5 7881 typ host"),
             Some(target)
         )
         .unwrap()
         .is_none());
         let end = encode("");
-        assert_eq!(local_signal(&end, Some(target)).unwrap(), Some(end));
+        assert_eq!(local_signal(end.clone(), Some(target)).unwrap(), Some(end));
     }
 
     #[test]
@@ -107,13 +103,14 @@ mod tests {
                 ..Default::default()
             }),
         ] {
-            let data = SignalResponse {
+            let data: Bytes = SignalResponse {
                 message: Some(message),
             }
-            .encode_to_vec();
+            .encode_to_vec()
+            .into();
             for target in [None, Some("127.0.0.1:4000".parse().unwrap())] {
-                let filtered = local_signal(&data, target).unwrap().unwrap();
-                let signal = SignalResponse::decode(filtered.as_slice()).unwrap();
+                let filtered = local_signal(data.clone(), target).unwrap().unwrap();
+                let signal = SignalResponse::decode(filtered).unwrap();
                 match signal.message.unwrap() {
                     Message::Join(join) => assert!(join.ice_servers.is_empty()),
                     Message::Reconnect(reconnect) => assert!(reconnect.ice_servers.is_empty()),

@@ -311,7 +311,12 @@ impl Core {
         sent_avatar_revision: Option<u64>,
         last_message: &mut Option<String>,
     ) -> Value {
-        let members: Vec<_> = self
+        let mut snapshot = json!({
+            "type":"snapshot", "roomProtocol":ROOM_PROTOCOL,
+            "roomId":self.room_id, "roomName":format!("{} 的房间", self.owner_nickname),
+            "ownerId":self.owner, "ownerNickname":self.owner_nickname, "selfId":id,
+        });
+        snapshot["members"] = self
             .members
             .iter()
             .map(|(id, m)| {
@@ -323,12 +328,6 @@ impl Core {
             })
             .collect();
         let history = self.chat.history();
-        let mut snapshot = json!({
-            "type":"snapshot", "roomProtocol":ROOM_PROTOCOL,
-            "roomId":self.room_id, "roomName":format!("{} 的房间", self.owner_nickname),
-            "ownerId":self.owner, "ownerNickname":self.owner_nickname, "selfId":id,
-            "members":members,
-        });
         let mut start = 0;
         // A missing or evicted cursor needs a full window.
         if let Some(index) = last_message
@@ -339,8 +338,7 @@ impl Core {
             start = index + 1;
         }
         *last_message = history.back().map(|m| m.id.clone());
-        let messages: Vec<_> = history.iter().skip(start).collect();
-        snapshot["messages"] = json!(messages);
+        snapshot["messages"] = history.iter().skip(start).map(|m| json!(m)).collect();
         snapshot
     }
 
