@@ -1,37 +1,77 @@
-<img src="ui/public/grovecall.png" alt="友声 GroveCall 图标，一只展翅抬喙的黑白小鸟" width="72" height="72">
+<p align="center">
+  <img src="ui/public/grovecall.png" width="88" height="88" alt="湖蓝色的友声图标，一只白色小鸟正仰头鸣叫">
+</p>
 
-# 友声 GroveCall
+<h1 align="center">友声 GroveCall</h1>
 
-友声是一款 Windows 游戏组队语音软件。每位玩家都可以在自己的电脑上主持房间，发一条邀请链接，和朋友在房间里通话、发文字。
+<p align="center">
+  Windows 游戏组队语音。用自己的电脑开房，发个链接，和队友一起通话、发消息。
+</p>
 
-**[下载 Windows x64 安装包](https://github.com/duankong/yousheng/releases/latest/download/yousheng-windows-x64-setup.exe)** · [查看最新版本和源码](https://github.com/duankong/yousheng/releases/latest)
+<p align="center">
+  <strong><a href="https://github.com/duankong/yousheng/releases/latest/download/yousheng-windows-x64-setup.exe">下载 Windows x64 安装包</a></strong>
+  &nbsp; · &nbsp; <a href="https://github.com/duankong/yousheng/releases/latest">更新说明与源码</a>
+</p>
 
-「友声」取自《诗经·小雅·伐木》中的“嘤其鸣矣，求其友声”。图标里抬起喙的小鸟，呼应了林间鸣鸟寻找同伴的画面。[诗经原文](https://ctext.org/book-of-poetry/fa-mu/zhs)
+![三人正在友声房间里聊天，右侧展开了阿白的个人收听设置，音量为 80%](docs/images/room.webp)
 
-## 第一次和队友通话
+## 和队友开一局
 
-1. **每个人**打开友声，第一次填写昵称。之后点击自己的头像，可以改昵称、换头像或恢复默认头像。
-2. **房主**打开软件后，本机房间会自动开启。点「邀请好友 → 复制链接」，把链接发给队友。等好友进来，首页会切换到聊天和成员列表。
-3. **队友**打开邀请链接，或在首页点「加入房间」并粘贴链接。进房后可以发文字，看到「语音已连接」后就能通话。
+房主和队友安装同一个客户端，第一次打开时填个昵称就行。无需注册账号或另租服务器。
 
-### 声音与设置
+1. **开房**　友声自动在本机开启房间。在首页点「邀请好友 → 复制链接」，发给队友。
+2. **加入**　队友打开链接，或在首页点「加入房间」粘贴链接。下次可以从「历史房间」直接加入。
+3. **通话**　看到底部的「语音已连接」就能开麦。集合点、游戏房间号也可以发在聊天里。
 
-- **快捷调音**　首页和通话的右下角都提供麦克风和扬声器。悬停后可拖动滑块调整音量，单击图标可切换静音。调完扬声器音量时，会以新音量播放一声短促的试听音。
-- **自己的声音**　在「软件设置 → 声音」选择麦克风和扬声器，调整音量、降噪和回声消除。修改会即时应用并记在本机。可选持续开麦、语音激活或全局按键说话。使用语音激活时可以调整触发阈值。
-- **队友的音量**　点成员旁的音量控件，单独调大、调小或静音对方。这只影响你自己听到的声音。
-- **软件更新**　在「软件设置 → 软件更新」可以手动检查更新，也可以关闭启动时自动检查。回到首页后可下载并安装更新，安装程序启动前会关闭空房。
+<p align="center">
+  <a href="docs/images/home.webp"><img src="docs/images/home.webp" width="49%" alt="我的房间首页，可邀请好友、加入房间或从历史房间重进"></a>
+  <a href="docs/images/audio.webp"><img src="docs/images/audio.webp" width="49%" alt="声音设置，可选择输入输出设备、发言方式和语音激活阈值"></a>
+</p>
 
-### 房间与聊天记录
+## 游戏里怎么调声音
 
-加入好友房间后，本机主持的房间会关闭。访客可以随时退出，房主可以关闭整个房间。成功加入过的好友房间会记在本机，之后可以从首页的「历史房间」快捷加入。
+- **快捷调音**　点右下角的麦克风或扬声器切换静音。鼠标悬停后拖动滑块，调完扬声器音量会播放试听音。
+- **队友音量**　点成员列表里的队友，单独调节音量或开启「我不听此人」。只有你听到的声音会变。
+- **发言方式**　在「软件设置 → 声音」选择持续开麦、语音激活或按键说话。语音激活可对照实时输入电平调阈值，按键说话可设全局快捷键。
+- **耳机和麦克风**　在同一页切换输入、输出设备，按需开启降噪和回声消除。设置即时生效，保存在本机。
 
-自己的发言在右侧，队友的发言在左侧。按 Enter 发送，Shift + Enter 换行。等待房主确认期间可以继续发下一条。如果提示「发送未确认」，先看聊天里是否已有这条消息，再决定是否把原文放回输入框。
+## 房间与连接
 
-房主关房或退出友声后，所有人的会话就会结束。**房间保留本次会话最近 100 条文字消息，关房后清空。** 每位玩家的身份和声音设置保存在自己的电脑上。
+**房主要保持在线。** 访客可以随时退出。房主关闭房间、退出友声或成功加入另一个房间后，原房间的通话就会结束。房间只保留本次会话最近 100 条文字消息，关房后清空。
 
-## 开发与验证
+<details>
+<summary><strong>怎么换头像、发多行消息或找回未确认的消息？</strong></summary>
 
-在 Windows x64 上安装 Node.js 22.12 或更高版本、Rust stable MSVC 和含 Windows SDK 的 Visual Studio C++ Build Tools。桌面端使用系统 WebView2。仓库根目录下运行：
+点自己的头像可以修改昵称、换头像或恢复默认头像。聊天时按 <kbd>Enter</kbd> 发送，按 <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行。
+
+等房主确认时可以继续发下一条。遇到「发送未确认」，先核对聊天记录，再决定是否点「放回输入框」重发。
+
+</details>
+
+<details>
+<summary><strong>听到断音或延迟，怎么查连接？</strong></summary>
+
+友声优先尝试直连，需要时通过 iroh 中继。点窗口底部的连接状态，访客能看到连接方式以及到房主的网络往返时间。房主能分别查看直连和中继的连接数、往返时间与发送速率。双方都能查看最近一条文字消息的确认耗时。
+
+需要进一步排查时，在退出友声前打开「软件设置 → 通话诊断 → 导出诊断」。报告保存在「下载」文件夹，记录本次运行最近 30 分钟的设备、语音和网络统计。
+
+</details>
+
+<details>
+<summary><strong>怎么更新客户端？</strong></summary>
+
+在「软件设置 → 软件更新」手动检查新版本，也可以关闭启动时自动检查。结束通话回到首页后，点「下载并安装」。友声会验证更新，关闭本机空房间并重新启动。
+
+</details>
+
+## 开发与构建
+
+桌面端使用 Tauri、Vue 和 Rust。[界面组件](ui/src/features) 处理房间和声音交互，[lobby](src-tauri/src/lobby) 管理成员与语音资格，[chat](src-tauri/src/chat) 管理当局消息。房主运行随包的 LiveKit Server，[network](src-tauri/src/network.rs) 通过 iroh 传递信令和媒体包，[voice](src-tauri/src/voice) 负责音频采集、处理和播放。
+
+<details>
+<summary><strong>在 Windows 上运行、测试和打包</strong></summary>
+
+准备 Windows x64、Node.js 22.12 或更高版本、Rust stable MSVC、带 Windows SDK 的 Visual Studio C++ Build Tools 和 WebView2。打开 PowerShell，在仓库根目录按需运行以下命令。
 
 ```powershell
 .\scripts\desktop.ps1 dev
@@ -40,33 +80,44 @@
 .\scripts\desktop.ps1 build
 ```
 
-脚本会下载锁定版本的依赖，并校验官方 LiveKit Server 和 WebRTC 压缩包。安装程序位于 `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`。
+脚本会下载锁定版本的依赖，并校验官方 LiveKit Server 和 WebRTC 压缩包。`test -Integration` 还会启动语音服务和独立客户端，验证本机中继场景。做桌面冒烟测试时，可将 `DUIPIN_DATA_DIR` 指向临时目录，隔离测试身份、设置和历史房间。
 
-`test -Integration` 会启动随包的语音服务和独立客户端，并运行本机中转场景。桌面冒烟测试可将 `DUIPIN_DATA_DIR` 指向临时目录，以隔离测试身份、设置和历史房间。
+本地安装包位于 `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`。
 
-开发界面位于 `ui/src/features`。Rust 的 `chat` 管理当局消息，`lobby` 管理房间成员与语音资格，`network` 承载连接和媒体包，`voice` 负责音频采集、处理和播放。本机主持房间时会启动随包的 LiveKit Server。
+</details>
 
-邀请默认使用 `duipin://`。聊天工具若不允许直接打开此协议，可以粘贴进客户端。要为自己的分发版本提供 HTTPS 邀请，可将 `invite/index.html` 托管在自己的 HTTPS 地址，并在构建前将环境变量 `DUIPIN_INVITE_BASE` 设为该页面地址。邀请凭证位于链接片段中。
+<details>
+<summary><strong>为自己的分发版本配置 HTTPS 邀请</strong></summary>
 
-连接优先尝试直连，也可经过 iroh 的共享中转。打开连接详情，可以查看最近一条文字消息的确认耗时。访客还可以看到当前走直连还是中继，以及到房主的网络往返时间。
+默认邀请使用 `duipin://`。如果聊天工具限制自定义协议，可以把链接粘贴到客户端。要使用 HTTPS 邀请，将 [邀请页](invite/index.html) 托管在自己的 HTTPS 地址，构建前将环境变量 `DUIPIN_INVITE_BASE` 设为该地址。邀请凭证放在链接片段中。
 
-## Windows 发布
+</details>
 
-普通本地构建用 `.\scripts\desktop.ps1 build`，可直接生成供本机安装的程序。正式发布用 `.\scripts\desktop.ps1 build -SignedRelease`，同时生成安装包和应用更新签名。构建前将 `TAURI_SIGNING_PRIVATE_KEY` 指向与项目更新公钥配对的私钥文件。如果密钥设有密码，将密码放入 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 环境变量。保管好私钥和密码，后续版本需要使用同一把密钥签名。[Tauri 更新签名文档](https://v2.tauri.app/plugin/updater/)
+<details>
+<summary><strong>签名与 GitHub Releases</strong></summary>
 
-从发布提交重新构建并测试，用带注释的标签 `v<版本号>` 标记该提交。在仓库根目录运行以下示例，将版本号和路径替换成本次发布的值。`-OutputDirectory` 指定一个新目录。
+正式发布前，用干净的发布提交重新构建并测试，以带注释的 `v<版本号>` 标签标记该提交。将 `TAURI_SIGNING_PRIVATE_KEY` 指向与项目更新公钥配对的私钥文件。若密钥设有密码，将密码放入 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。妥善保管密钥和密码，后续更新需要使用同一把密钥签名。[Tauri 更新签名文档](https://v2.tauri.app/plugin/updater/)
+
+在仓库根目录运行以下命令。将 `-Notes` 换成本次更新说明，并为 `-OutputDirectory` 指定一个新目录。
 
 ```powershell
+.\scripts\desktop.ps1 build -SignedRelease
 $version = (Get-Content src-tauri/tauri.conf.json -Raw -Encoding UTF8 | ConvertFrom-Json).version
 $installer = "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/友声_${version}_x64-setup.exe"
 .\scripts\release-assets.ps1 -Revision "v$version" -Installer $installer -OutputDirectory (Join-Path $env:TEMP "yousheng-$version") -Notes '本次版本的更新说明'
 ```
 
-脚本读取安装包旁的 `.exe.sig` 并输出四个文件。将它们上传到对应标签的 GitHub Release，把正式版标为 Latest，客户端即可从该 Release 的 `latest.json` 发现新版本。
+打包脚本读取安装包旁的 `.exe.sig` 并生成以下四个文件。将它们上传到对应标签的 GitHub Release，标为 Latest 后，客户端即可通过 `latest.json` 发现新版本。
 
-| Release 文件 | 用途 |
+| 文件 | 用途 |
 | --- | --- |
-| `yousheng-windows-x64-setup.exe` | 玩家直接安装，也是客户端下载并校验签名的安装包 |
+| `yousheng-windows-x64-setup.exe` | 玩家直接安装、客户端更新和签名校验 |
 | `yousheng-<版本号>-windows-x64.zip` | 同一安装包的压缩版 |
-| `yousheng-<版本号>-source.zip` | 发布提交的完整受版本控制源码，包含依赖锁文件和构建脚本 |
+| `yousheng-<版本号>-source.zip` | 发布提交的源码、依赖锁文件和构建脚本 |
 | `latest.json` | 更新版本、说明、签名和该版本的安装包地址 |
+
+</details>
+
+---
+
+<p align="center">嘤其鸣矣，求其友声。<br><sub>「友声」与图标中的鸣鸟取意于<a href="https://ctext.org/book-of-poetry/fa-mu/zhs">《诗经·小雅·伐木》</a></sub></p>
