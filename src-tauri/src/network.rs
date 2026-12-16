@@ -3,14 +3,22 @@
 use crate::diagnostics::{Diagnostics, Event, Role, RoomDiagnostics, RoomPhase};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use bytes::Bytes;
-use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
+use futures_util::{
+    future::{select_ok, BoxFuture},
+    stream::{self, BoxStream, FuturesUnordered},
+    FutureExt, StreamExt,
+};
 use iroh::{
-    endpoint::{presets, Builder, Connection, PathEvent, SendDatagramError},
-    Endpoint, EndpointAddr, SecretKey, TransportAddr,
+    address_lookup::{self, AddressLookup},
+    endpoint::{
+        default_relay_mode, presets, BindError, Builder, Connection, PathEvent, SendDatagramError,
+    },
+    Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr, Watcher,
 };
 use std::{
     collections::HashMap,
     future::Future,
+    io::ErrorKind,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -492,8 +500,20 @@ fn transport_sample_interval() -> Duration {
     TRANSPORT_SAMPLE_INTERVAL
 }
 
-fn endpoint_builder() -> Builder {
-    let builder = Endpoint::builder(presets::N0);
+// A room's public identity survives restarts. Keep its LAN port reproducible
+// even for clients that only have an invitation from a random-port release.
+fn host_port(id: EndpointId) -> u16 {
+    let bytes = id.as_bytes();
+    20_000 + u16::from_be_bytes([bytes[0], bytes[1]]) % 20_000
+}
+
+fn endpoint_builder(port: u16) -> Builder {
+    let mut builder = Endpoint::builder(presets::N0);
+    if port != 0 {
+        builder = builder
+            .bind_addr((Ipv4Addr::UNSPECIFIED, port))
+            .expect("first IPv4 bind");
+    }
     #[cfg(test)]
     let builder = match TEST_DATAGRAM_SEND_BUFFER_BYTES.try_with(|bytes| *bytes) {
         Ok(bytes) => {
@@ -691,10 +711,52 @@ impl Ticket {
             key: parts.1.into(),
         })
     }
+
+    fn preferred_lan(&self) -> Option<EndpointAddr> {
+        // NAT can remap a public port. Only infer new local IPv4 candidates.
+        let mut address = EndpointAddr::new(self.address.id);
+        let port = host_port(address.id);
+        for socket in self.address.ip_addrs() {
+            let SocketAddr::V4(addr) = socket else {
+                continue;
+            };
+            let ip = *addr.ip();
+            if ip.is_private() || ip.is_loopback() || ip.is_link_local() {
+                address = address.with_ip_addr((ip, port).into());
+            }
+        }
+        address
+            .addrs
+            .retain(|addr| !self.address.addrs.contains(addr));
+        (!address.is_empty()).then_some(address)
+    }
+}
+
+// A canceled join or the losing dial must also close its endpoint, without
+// waiting for QUIC to drain on the successful connection's critical path.
+struct RoomEndpoint(Endpoint);
+
+impl std::ops::Deref for RoomEndpoint {
+    type Target = Endpoint;
+    fn deref(&self) -> &Endpoint {
+        &self.0
+    }
+}
+
+impl Drop for RoomEndpoint {
+    fn drop(&mut self) {
+        if self.is_closed() {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let endpoint = self.0.clone();
+            runtime.spawn(async move { endpoint.close().await });
+        }
+    }
 }
 
 pub struct HostEndpoint {
-    ep: Endpoint,
+    ep: RoomEndpoint,
     accept: JoinHandle<()>,
     links: HostLinks,
 }
@@ -706,18 +768,32 @@ impl HostEndpoint {
         media: SocketAddrV4,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
-        let builder = endpoint_builder();
-        #[cfg(test)]
-        let builder = match TEST_HOST_RELAY_PROXY.try_with(Clone::clone) {
-            Ok(proxy) => builder.proxy_url(proxy),
-            Err(_) => builder,
+        let secret = SecretKey::from_bytes(&seed);
+        let bind = |port| {
+            let builder = endpoint_builder(port);
+            #[cfg(test)]
+            let builder = match TEST_HOST_RELAY_PROXY.try_with(Clone::clone) {
+                Ok(proxy) => builder.proxy_url(proxy),
+                Err(_) => builder,
+            };
+            builder
+                .secret_key(secret.clone())
+                .alpns(vec![ALPN.to_vec()])
+                .bind()
         };
-        let ep = builder
-            .secret_key(SecretKey::from_bytes(&seed))
-            .alpns(vec![ALPN.to_vec()])
-            .bind()
-            .await
-            .map_err(err)?;
+        let ep = match bind(host_port(secret.public())).await {
+            // Another room or a Windows port reservation may own this port.
+            Err(BindError::Sockets { source, .. })
+                if matches!(
+                    source.kind(),
+                    ErrorKind::AddrInUse | ErrorKind::PermissionDenied
+                ) =>
+            {
+                bind(0).await
+            }
+            result => result,
+        }
+        .map_err(err)?;
         let sample_interval = transport_sample_interval();
         #[cfg(test)]
         let receive_fault = TEST_HOST_RECEIVE_FAULT
@@ -755,7 +831,11 @@ impl HostEndpoint {
                 });
             }
         });
-        Ok(Self { ep, accept, links })
+        Ok(Self {
+            ep: RoomEndpoint(ep),
+            accept,
+            links,
+        })
     }
     pub(crate) fn connection_summary(&self) -> HostLinkSummary {
         host_link_summary(&self.links.lock().unwrap(), Instant::now())
@@ -779,16 +859,28 @@ impl HostEndpoint {
         &self,
         key: String,
     ) -> impl std::future::Future<Output = Result<String>> + 'static {
-        let ep = self.ep.clone();
+        // The room can close before the caller polls this future. An Endpoint
+        // clone here would keep its LAN port busy across a reopen.
+        let closed = self.ep.closed();
+        let mut address = self.ep.watch_addr();
+        let mut online = self.ep.home_relay_status().map(|relays| {
+            relays
+                .iter()
+                .any(|relay| relay.is_connected())
+                .then_some(())
+        });
         async move {
-            if force_relay() {
-                timeout(Duration::from_secs(12), ep.online())
-                    .await
-                    .map_err(|_| "强制中转模式无法连接公共中转服务".to_string())?;
-            } else {
-                let _ = timeout(Duration::from_secs(2), ep.online()).await;
+            let required = force_relay();
+            let wait = Duration::from_secs(if required { 12 } else { 2 });
+            tokio::select! {
+                biased;
+                _ = closed => return Err("本机房间已关闭".into()),
+                _ = online.initialized() => {},
+                _ = tokio::time::sleep(wait) => if required {
+                    return Err("强制中转模式无法连接公共中转服务".into());
+                },
             }
-            Self::encode_invite(ep.addr(), &key)
+            Self::encode_invite(address.get(), &key)
         }
     }
     fn encode_invite(address: EndpointAddr, key: &str) -> Result<String> {
@@ -807,23 +899,15 @@ impl HostEndpoint {
             Ok(direct)
         }
     }
-    pub async fn close(&self) {
+    pub async fn close(mut self) {
         self.accept.abort();
+        let _ = (&mut self.accept).await;
         self.ep.close().await;
     }
 }
 impl Drop for HostEndpoint {
     fn drop(&mut self) {
         self.accept.abort();
-        if self.ep.is_closed() {
-            return;
-        }
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let endpoint = self.ep.clone();
-            runtime.spawn(async move {
-                endpoint.close().await;
-            });
-        }
     }
 }
 
@@ -1064,8 +1148,52 @@ impl IncomingPackets {
     }
 }
 
+// A saved relay can be stale before the reopened host's lookup record propagates.
+// Supply extra paths to the same iroh handshake, after the normal routes get a
+// head start. The invitation key is only sent once, after peer authentication.
+#[derive(Debug)]
+struct RelayFallback(EndpointAddr);
+
+fn relay_candidates(address: &EndpointAddr) -> EndpointAddr {
+    let relays = default_relay_mode().relay_map();
+    #[cfg(test)]
+    let relays = TEST_RELAY.try_with(Clone::clone).unwrap_or(relays);
+    EndpointAddr::from_parts(
+        address.id,
+        relays
+            .urls::<Vec<_>>()
+            .into_iter()
+            .chain(address.relay_urls().cloned())
+            .map(TransportAddr::Relay),
+    )
+}
+
+impl AddressLookup for RelayFallback {
+    fn resolve(
+        &self,
+        id: EndpointId,
+    ) -> Option<BoxStream<'static, std::result::Result<address_lookup::Item, address_lookup::Error>>>
+    {
+        if id != self.0.id || self.0.is_empty() {
+            return None;
+        }
+        let extra = self.0.clone();
+        Some(
+            stream::once(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Ok(address_lookup::Item::new(
+                    extra.into(),
+                    "relay-fallback",
+                    None,
+                ))
+            })
+            .boxed(),
+        )
+    }
+}
+
 pub struct GuestEndpoint {
-    ep: Endpoint,
+    ep: RoomEndpoint,
     conn: Connection,
     media_counters: Arc<MediaCounters>,
     tasks: Vec<JoinHandle<()>>,
@@ -1073,22 +1201,77 @@ pub struct GuestEndpoint {
     pub media: SocketAddrV4,
 }
 impl GuestEndpoint {
+    async fn bind(address: &EndpointAddr) -> Result<RoomEndpoint> {
+        let mut extra = relay_candidates(address);
+        extra.addrs.retain(|addr| !address.addrs.contains(addr));
+        endpoint_builder(0)
+            .address_lookup(RelayFallback(extra))
+            .bind()
+            .await
+            .map(RoomEndpoint)
+            .map_err(err)
+    }
+
+    async fn dial(ep: RoomEndpoint, ticket: &Ticket) -> Result<(RoomEndpoint, Connection)> {
+        async fn connect(
+            ep: RoomEndpoint,
+            address: EndpointAddr,
+        ) -> Result<(RoomEndpoint, Connection)> {
+            let conn = ep
+                .connect(address, ALPN)
+                .await
+                .map_err(|e| format!("无法建立到房间的加密连接：{e}"))?;
+            Ok((ep, conn))
+        }
+
+        // iroh merges paths to the same ID within an endpoint. If either port
+        // was reused by another room, its TLS failure must not sink both dials.
+        let has_ip = ticket.address.ip_addrs().next().is_some() && !ep.bound_sockets().is_empty();
+        let original = connect(ep, ticket.address.clone());
+        if !has_ip {
+            return original.await;
+        }
+        let result = if let Some(lan) = ticket.preferred_lan() {
+            let fallback = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                connect(Self::bind(&lan).await?, lan).await
+            };
+            select_ok([original.boxed(), fallback.boxed()])
+                .await
+                .map(|(connected, _)| connected)
+        } else {
+            original.await
+        };
+        if result.is_ok() {
+            return result;
+        }
+
+        // An old IP can answer before relay discovery finishes, even when the
+        // saved port is already the preferred one. Retry once without stale IPs.
+        let relays = relay_candidates(&ticket.address);
+        if relays.is_empty() {
+            return result;
+        }
+        let relay = endpoint_builder(0)
+            .clear_address_lookup()
+            .bind()
+            .await
+            .map_err(err)?;
+        connect(RoomEndpoint(relay), relays).await
+    }
+
     pub async fn start(ticket: &Ticket, diagnostics: &RoomDiagnostics) -> Result<Self> {
-        let ep = endpoint_builder().bind().await.map_err(err)?;
+        let ep = Self::bind(&ticket.address).await?;
         if force_relay() {
             timeout(Duration::from_secs(12), ep.online())
                 .await
                 .map_err(|_| "本机无法连接中转服务".to_string())?;
         }
-        let conn = diagnostics
+        let (ep, conn) = diagnostics
             .measure(RoomPhase::DialPeer, async {
-                timeout(
-                    Duration::from_secs(20),
-                    ep.connect(ticket.address.clone(), ALPN),
-                )
-                .await
-                .map_err(|_| "房间暂时离线，或此网络无法连接中转".to_string())?
-                .map_err(|e| format!("无法建立到房间的加密连接：{e}"))
+                timeout(Duration::from_secs(20), Self::dial(ep, ticket))
+                    .await
+                    .map_err(|_| "房间暂时离线，或此网络无法连接中转".to_string())?
             })
             .await?;
         diagnostics
@@ -1266,6 +1449,7 @@ impl Drop for GuestEndpoint {
 mod tests {
     use super::*;
     use iroh::endpoint::QuicTransportConfig;
+    use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 
     #[test]
     fn host_links_detect_sustained_relay_slowdown_even_with_empty_queues() {
@@ -1394,6 +1578,248 @@ mod tests {
         .await
         .unwrap();
         (sender.unwrap(), receiver.unwrap())
+    }
+
+    fn available_host_port() -> ([u8; 32], std::net::UdpSocket) {
+        for _ in 0..64 {
+            let seed = crate::preferences::random_key();
+            let port = host_port(SecretKey::from_bytes(&seed).public());
+            if let Ok(socket) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)) {
+                return (seed, socket);
+            }
+        }
+        panic!("no available LAN port for the rejoin test");
+    }
+
+    async fn rejoin_host(seed: [u8; 32]) -> HostEndpoint {
+        Box::pin(HostEndpoint::start(
+            seed,
+            "a".repeat(64),
+            0,
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            Diagnostics::default(),
+        ))
+        .await
+        .unwrap()
+    }
+
+    async fn rejoin_guest(ticket: &Ticket) -> GuestEndpoint {
+        let room = Diagnostics::default().room(Role::Guest);
+        timeout(
+            Duration::from_secs(8),
+            Box::pin(GuestEndpoint::start(ticket, &room)),
+        )
+        .await
+        .expect("saved invitation could not reach the reopened host")
+        .unwrap()
+    }
+
+    async fn lan_only(test: impl Future<Output = ()>) {
+        TEST_RELAY
+            .scope(
+                iroh::RelayMap::empty(),
+                TEST_RELAY_WITH_IP.scope(true, test),
+            )
+            .await;
+    }
+
+    #[test]
+    fn rejoin_only_adds_a_preferred_port_for_local_ipv4_addresses() {
+        let id = SecretKey::from_bytes(&crate::preferences::random_key()).public();
+        let lan = Ipv4Addr::new(192, 168, 0, 2);
+        let address = EndpointAddr::new(id)
+            .with_ip_addr((lan, 50_000).into())
+            .with_ip_addr("192.0.2.1:50001".parse().unwrap())
+            .with_ip_addr("[::1]:50002".parse().unwrap());
+        let mut ticket = Ticket {
+            address,
+            key: "a".repeat(64),
+        };
+        let preferred = (lan, host_port(id)).into();
+        assert_eq!(
+            ticket.preferred_lan(),
+            Some(EndpointAddr::new(id).with_ip_addr(preferred))
+        );
+        ticket.address = ticket.address.with_ip_addr(preferred);
+        assert!(ticket.preferred_lan().is_none());
+    }
+
+    #[tokio::test]
+    async fn rejoin_after_reopen_keeps_the_old_direct_invitation_usable() {
+        lan_only(async {
+            let (seed, _) = available_host_port();
+            let host = rejoin_host(seed).await;
+            let mut ticket = Ticket::parse(&host.invite(&"a".repeat(64)).unwrap()).unwrap();
+            ticket
+                .address
+                .addrs
+                .retain(|addr| matches!(addr, TransportAddr::Ip(ip) if ip.is_ipv4()));
+            assert!(!ticket.address.is_empty());
+            let connected_guest = rejoin_guest(&ticket).await;
+            // Sharing can release the room lock before its future gets polled.
+            let pending_share = host.share_invite("a".repeat(64));
+            host.close().await;
+
+            let reopened = rejoin_host(seed).await;
+            // Old clients only know the exact address from the first invitation.
+            assert!(
+                !ticket.address.addrs.is_disjoint(&reopened.ep.addr().addrs),
+                "the original LAN address no longer reaches this host"
+            );
+            assert!(timeout(Duration::from_millis(500), pending_share)
+                .await
+                .expect("sharing did not notice the room had closed")
+                .is_err());
+            connected_guest.close().await;
+            let guest = rejoin_guest(&ticket).await;
+            assert_eq!(guest.selected_transport(), Some("direct"));
+            guest.close().await;
+            reopened.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rejoin_from_a_legacy_random_port_works_without_relay_or_lookup() {
+        lan_only(async {
+            let (seed, _) = available_host_port();
+            let host = rejoin_host(seed).await;
+            let stale = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let ticket = Ticket {
+                address: EndpointAddr::new(host.ep.id()).with_ip_addr(stale.local_addr().unwrap()),
+                key: "a".repeat(64),
+            };
+            let guest = timeout(Duration::from_secs(2), rejoin_guest(&ticket))
+                .await
+                .expect("LAN rejoin waited for relay fallback");
+            assert_eq!(guest.selected_transport(), Some("direct"));
+            guest.close().await;
+            host.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rejoin_when_a_different_room_uses_the_old_port() {
+        lan_only(async {
+            let first = available_host_port();
+            let second = available_host_port();
+            let mut candidates = [first, second];
+            candidates.sort_by_key(|(_, socket)| socket.local_addr().unwrap().port());
+            let [(old, old_socket), (current, current_socket)] = candidates;
+            let stale_port = old_socket.local_addr().unwrap().port();
+            drop((old_socket, current_socket));
+            let other = rejoin_host(old).await;
+            let host = rejoin_host(current).await;
+            let ticket = Ticket {
+                address: EndpointAddr::new(host.ep.id())
+                    .with_ip_addr((Ipv4Addr::LOCALHOST, stale_port).into()),
+                key: "a".repeat(64),
+            };
+            let guest = rejoin_guest(&ticket).await;
+            assert_eq!(guest.conn.remote_id(), host.ep.id());
+            guest.close().await;
+            host.close().await;
+            other.close().await;
+        })
+        .await;
+    }
+
+    async fn occupy_preferred_port() -> ([u8; 32], RoomEndpoint) {
+        let (seed, occupied) = available_host_port();
+        let port = occupied.local_addr().unwrap().port();
+        drop(occupied);
+        let other = local_endpoint()
+            .bind_addr((Ipv4Addr::UNSPECIFIED, port))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let listener = other.clone();
+        tokio::spawn(async move {
+            if let Some(incoming) = listener.accept().await {
+                let _ = incoming.await;
+            }
+        });
+        (seed, RoomEndpoint(other))
+    }
+
+    #[tokio::test]
+    async fn rejoin_with_an_occupied_port_can_use_a_fresh_invitation() {
+        lan_only(async {
+            let (seed, other) = occupy_preferred_port().await;
+            let host = rejoin_host(seed).await;
+            let ticket = Ticket::parse(&host.invite(&"a".repeat(64)).unwrap()).unwrap();
+            let address = ticket.address.ip_addrs().find(|ip| ip.is_ipv4()).unwrap();
+            assert_ne!(address.port(), host_port(host.ep.id()));
+            let guest = rejoin_guest(&ticket).await;
+            assert_eq!(guest.conn.remote_id(), host.ep.id());
+            assert_eq!(guest.selected_transport(), Some("direct"));
+            guest.close().await;
+            host.close().await;
+            other.close().await;
+        })
+        .await;
+    }
+
+    async fn relay() -> (Server, iroh::RelayUrl) {
+        let mut config = ServerConfig::default();
+        config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+        let server = Box::pin(Server::spawn(config)).await.unwrap();
+        let url: iroh::RelayUrl = format!("http://{}", server.http_addr().unwrap())
+            .parse()
+            .unwrap();
+        (server, url)
+    }
+
+    #[tokio::test]
+    async fn rejoin_via_relay_when_another_room_takes_the_saved_preferred_port() {
+        let (server, url) = relay().await;
+        let (seed, other) = occupy_preferred_port().await;
+        let map = iroh::RelayMap::from_iter([url]);
+        let host = TEST_RELAY.scope(map.clone(), rejoin_host(seed)).await;
+        host.wait_for_relay().await.unwrap();
+        let id = host.ep.id();
+        let ticket = Ticket {
+            address: EndpointAddr::new(id)
+                .with_ip_addr((Ipv4Addr::LOCALHOST, host_port(id)).into()),
+            key: "a".repeat(64),
+        };
+        let guest = TEST_RELAY
+            .scope(map, TEST_RELAY_WITH_IP.scope(true, rejoin_guest(&ticket)))
+            .await;
+        assert_eq!(guest.conn.remote_id(), id);
+        assert_eq!(guest.selected_transport(), Some("relay"));
+        guest.close().await;
+        host.close().await;
+        other.close().await;
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejoin_when_the_host_moves_to_another_relay() {
+        let seed = crate::preferences::random_key();
+        let (old_server, old_url) = relay().await;
+        let (new_server, new_url) = relay().await;
+        let old_map = [old_url.clone()].into_iter().collect();
+        let old = TEST_RELAY.scope(old_map, rejoin_host(seed)).await;
+        old.wait_for_relay().await.unwrap();
+        let ticket = Ticket::parse(&old.invite(&"a".repeat(64)).unwrap()).unwrap();
+        assert_eq!(ticket.address.relay_urls().count(), 1);
+        assert!(ticket.address.ip_addrs().next().is_none());
+        old.close().await;
+
+        let new_map = [new_url.clone()].into_iter().collect();
+        let host = TEST_RELAY.scope(new_map, rejoin_host(seed)).await;
+        host.wait_for_relay().await.unwrap();
+        // The old relay is still reachable but no longer serves this identity.
+        let both = [old_url, new_url].into_iter().collect();
+        let guest = TEST_RELAY.scope(both, rejoin_guest(&ticket)).await;
+        assert_eq!(guest.selected_transport(), Some("relay"));
+        guest.close().await;
+        host.close().await;
+        old_server.shutdown().await.unwrap();
+        new_server.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -1648,7 +2074,7 @@ mod tests {
     async fn smaller_datagram_buffer_sheds_older_media_without_using_streams() {
         let host = TEST_DATAGRAM_SEND_BUFFER_BYTES
             .scope(4096, async {
-                endpoint_builder()
+                endpoint_builder(0)
                     .relay_mode(iroh::RelayMode::Disabled)
                     .clear_address_lookup()
                     .alpns(vec![ALPN.to_vec()])
