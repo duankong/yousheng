@@ -102,16 +102,17 @@ struct WireSnapshot<'a> {
     voice_unavailable: Option<&'a str>,
     #[serde(default)]
     voice_pending: Option<&'a str>,
+    members_version: u64,
     #[serde(borrow)]
-    members: Vec<WireMember<'a>>,
+    members: Option<Vec<WireMember<'a>>>,
 }
 
 #[derive(Deserialize)]
 struct WireMember<'a> {
     id: &'a str,
     name: &'a str,
-    #[serde(rename = "avatar", default, deserialize_with = "present_avatar")]
-    _avatar: Option<&'a str>,
+    #[serde(default, deserialize_with = "present_avatar")]
+    avatar: Option<&'a str>,
 }
 
 fn present_avatar<'de, D: Deserializer<'de>>(
@@ -127,16 +128,16 @@ struct WireChat<'a> {
 }
 
 #[derive(Default)]
-struct ChatCursor {
+struct SnapshotCursor {
+    room_id: String,
+    self_id: String,
+    members_version: u64,
+    sequence: u64,
     last_id: Option<String>,
     len: usize,
 }
 
-fn decode_snapshot(
-    event: &mut Value,
-    room: Option<&str>,
-    chat_cursor: &mut ChatCursor,
-) -> Result<(), String> {
+fn decode_snapshot(event: &mut Value, cursor: &mut SnapshotCursor) -> Result<(), String> {
     if event["type"] != "snapshot" {
         return Err(event["message"].as_str().unwrap_or("加入房间失败").into());
     }
@@ -153,22 +154,34 @@ fn decode_snapshot(
         snapshot.owner_nickname,
         snapshot.self_id,
     ];
-    let mut member_ids = HashSet::with_capacity(snapshot.members.len());
+    let initial = cursor.sequence == 0;
+    let version = snapshot.members_version;
     if room_fields.iter().any(|field| field.is_empty())
         || snapshot.voice_unavailable.is_some_and(str::is_empty)
         || snapshot.voice_pending.is_some_and(str::is_empty)
-        || room.is_some_and(|expected| expected != snapshot.room_id)
-        || snapshot.members.iter().any(|member| {
-            member.id.is_empty() || member.name.is_empty() || !member_ids.insert(member.id)
-        })
-        || !member_ids.contains(snapshot.self_id)
-        || event["members"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|member| !member.is_object())
+        || !initial && (cursor.room_id != snapshot.room_id || cursor.self_id != snapshot.self_id)
+        || version < cursor.members_version
     {
         return Err("房间状态无效".into());
+    }
+    if let Some(members) = snapshot.members {
+        let mut ids = HashSet::with_capacity(members.len());
+        if members.iter().any(|member| {
+            member.id.is_empty()
+                || member.name.is_empty()
+                || !ids.insert(member.id)
+                || initial && member.avatar.is_none()
+        }) || !ids.contains(snapshot.self_id)
+            || event["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|member| !member.is_object())
+        {
+            return Err("房间状态无效".into());
+        }
+    } else if initial || event.get("members").is_some() || version != cursor.members_version {
+        return Err("房间成员同步失败".into());
     }
     let chat = WireChat::deserialize(&*event).map_err(|_| "房间聊天记录同步失败")?;
     if chat.messages.iter().any(|message| {
@@ -186,15 +199,23 @@ fn decode_snapshot(
         .unwrap()
         .iter()
         .any(|message| !message.is_object())
-        || !retain_chat_delta(event, chat_cursor)
+        || !retain_chat_delta(event, cursor)
     {
         return Err("房间聊天记录同步失败".into());
     }
+    if initial {
+        cursor.room_id = event["roomId"].as_str().unwrap().to_owned();
+        cursor.self_id = event["selfId"].as_str().unwrap().to_owned();
+    }
+    cursor.members_version = version;
+    // Number only validated frames locally, including the command's initial reply.
+    cursor.sequence += 1;
+    event["sequence"] = cursor.sequence.into();
     Ok(())
 }
 
 // Keep the cursor and window size on the Rust side. The UI expands validated deltas.
-fn retain_chat_delta(snapshot: &mut Value, cursor: &mut ChatCursor) -> bool {
+fn retain_chat_delta(snapshot: &mut Value, cursor: &mut SnapshotCursor) -> bool {
     let Some(fields) = snapshot.as_object_mut() else {
         return false;
     };
@@ -245,12 +266,18 @@ pub(crate) struct AcceptedRoom {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     base: String,
     initial: Value,
-    chat_cursor: ChatCursor,
+    cursor: SnapshotCursor,
 }
 
-pub(crate) fn emit_room(app: &AppHandle, session_id: &str, mut event: Value) {
+pub(crate) fn emit_room(app: &AppHandle, session_id: &str, mut event: Value) -> bool {
     event["sessionId"] = session_id.into();
-    let _ = app.emit("lobby-event", event);
+    app.emit("lobby-event", event).is_ok()
+}
+
+// A missed final snapshot has no later delta to expose the gap in the webview.
+fn emit_checkpoint(app: &AppHandle, session_id: &str, sequence: u64) {
+    let event = serde_json::json!({"type":"checkpoint", "sequence":sequence});
+    emit_room(app, session_id, event);
 }
 
 impl RoomSocket {
@@ -274,7 +301,7 @@ impl RoomSocket {
     ) -> Result<AcceptedRoom, String> {
         let Self { mut ws, base } = self;
         hello["roomProtocol"] = ROOM_PROTOCOL.into();
-        let mut chat_cursor = ChatCursor::default();
+        let mut cursor = SnapshotCursor::default();
         let initial = diagnostics
             .measure(RoomPhase::FirstRoomSnapshot, async {
                 timeout(Duration::from_secs(10), async {
@@ -289,7 +316,7 @@ impl RoomSocket {
                     let mut initial =
                         serde_json::from_str(first.to_text().map_err(|e| e.to_string())?)
                             .map_err(|e| e.to_string())?;
-                    decode_snapshot(&mut initial, None, &mut chat_cursor)?;
+                    decode_snapshot(&mut initial, &mut cursor)?;
                     Ok::<_, String>(initial)
                 })
                 .await
@@ -300,7 +327,7 @@ impl RoomSocket {
             ws,
             base,
             initial,
-            chat_cursor,
+            cursor,
         })
     }
 }
@@ -317,8 +344,8 @@ impl AcceptedRoom {
             .await
     }
 
-    pub(crate) fn snapshot(&self) -> &Value {
-        &self.initial
+    pub(crate) fn take_snapshot(&mut self) -> Value {
+        self.initial.take()
     }
 
     pub(crate) fn activate(
@@ -332,11 +359,9 @@ impl AcceptedRoom {
         let Self {
             mut ws,
             base,
-            initial,
-            mut chat_cursor,
+            mut cursor,
+            ..
         } = self;
-        let room = initial["roomId"].as_str().unwrap().to_owned();
-        emit_room(&app, &session_id, initial);
         let (commands, mut outgoing) = mpsc::channel::<Command>(64);
         let (target, mut wanted) = watch::channel::<Option<String>>(None);
         let audio = tokio::spawn(async move {
@@ -382,16 +407,18 @@ impl AcceptedRoom {
                                     let _=reply.send(result);
                                 },
                                 Some("snapshot")=>{
-                                    if let Err(message) = decode_snapshot(&mut event, Some(&room), &mut chat_cursor) {
+                                    if let Err(message) = decode_snapshot(&mut event, &mut cursor) {
                                         closure = message;
                                         break;
                                     }
-                                    emit_room(&app, &session_id, event);
+                                    if !emit_room(&app, &session_id, event) {
+                                        emit_checkpoint(&app, &session_id, cursor.sequence);
+                                    }
                                 }
-                                Some("voice")=>if event["roomId"] == room {
+                                Some("voice")=>if event["roomId"] == cursor.room_id {
                                     target.send_replace(event["token"].as_str().map(str::to_owned));
                                 },
-                                Some("error")=>emit_room(&app, &session_id, event),
+                                Some("error")=>{ emit_room(&app, &session_id, event); }
                                 Some("offline")=>{
                                     if let Some(message)=event["message"].as_str() { closure=message.to_owned(); }
                                     break;
@@ -399,7 +426,10 @@ impl AcceptedRoom {
                                 _=>{}
                             }
                         }
-                        Some(Ok(Message::Ping(p)))=>if ws.send(Message::Pong(p)).await.is_err(){break},
+                        Some(Ok(Message::Ping(p)))=>{
+                            if ws.send(Message::Pong(p)).await.is_err(){break}
+                            emit_checkpoint(&app, &session_id, cursor.sequence);
+                        }
                         Some(Ok(Message::Pong(_)))=>{},
                         _=>break
                     }
@@ -527,11 +557,11 @@ pub(crate) mod tests {
 
     #[test]
     fn chat_deltas_preserve_order_roll_over_and_accept_full_resync() {
-        let mut cursor = ChatCursor::default();
+        let mut cursor = SnapshotCursor::default();
         let mut full = wire_snapshot();
         full["messages"] = Value::Array((0..102).map(|n| wire_message(&n.to_string())).collect());
         full["retainedMessageCount"] = json!(102);
-        decode_snapshot(&mut full, None, &mut cursor).unwrap();
+        decode_snapshot(&mut full, &mut cursor).unwrap();
         assert_eq!(full["messages"].as_array().unwrap().len(), 100);
         assert_eq!(full["messages"][0]["id"], "2");
         assert!(full.get("retainedMessageCount").is_none());
@@ -540,7 +570,7 @@ pub(crate) mod tests {
         delta["messagesAfter"] = json!("101");
         delta["messages"] = json!([wire_message("102"), wire_message("103")]);
         delta["retainedMessageCount"] = json!(2);
-        decode_snapshot(&mut delta, Some("room"), &mut cursor).unwrap();
+        decode_snapshot(&mut delta, &mut cursor).unwrap();
         assert_eq!(
             delta["messages"],
             json!([wire_message("102"), wire_message("103")])
@@ -551,18 +581,18 @@ pub(crate) mod tests {
         let mut unchanged = wire_snapshot();
         unchanged["messagesAfter"] = json!("103");
         unchanged["messages"] = json!([]);
-        decode_snapshot(&mut unchanged, Some("room"), &mut cursor).unwrap();
+        decode_snapshot(&mut unchanged, &mut cursor).unwrap();
         assert_eq!(unchanged["messages"], json!([]));
         assert_eq!(unchanged["retainedMessageCount"], 100);
 
         let mut stale = wire_snapshot();
         stale["messagesAfter"] = json!("101");
-        assert!(decode_snapshot(&mut stale, Some("room"), &mut cursor).is_err());
+        assert!(decode_snapshot(&mut stale, &mut cursor).is_err());
         assert_eq!(cursor.last_id.as_deref(), Some("103"));
         assert_eq!(cursor.len, 100);
 
         let mut resync = wire_snapshot();
-        decode_snapshot(&mut resync, Some("room"), &mut cursor).unwrap();
+        decode_snapshot(&mut resync, &mut cursor).unwrap();
         assert_eq!(cursor.last_id.as_deref(), Some("message"));
         assert_eq!(cursor.len, 1);
     }
@@ -573,7 +603,7 @@ pub(crate) mod tests {
 
     fn wire_snapshot() -> Value {
         json!({
-            "type": "snapshot", "roomProtocol": 2,
+            "type": "snapshot", "roomProtocol": ROOM_PROTOCOL, "membersVersion": 1,
             "roomId": "room", "roomName": "Host's room", "ownerId": "host",
             "ownerNickname": "Host", "selfId": "guest",
             "members": [
@@ -609,12 +639,37 @@ pub(crate) mod tests {
         let mut invalid_chat = wire_snapshot();
         invalid_chat["messages"][0]["time"] = json!(8_640_000_000_000_001_u64);
 
-        for event in [invalid_member, invalid_chat] {
+        let mut missing_members = wire_snapshot();
+        missing_members.as_object_mut().unwrap().remove("members");
+        for event in [invalid_member, invalid_chat, missing_members] {
             assert!(
                 connect_to_snapshot(event.clone()).await.is_err(),
                 "accepted malformed initial snapshot: {event}"
             );
         }
+    }
+
+    #[test]
+    fn snapshot_reuse_requires_the_same_roster_and_player_and_local_sequence() {
+        let mut cursor = SnapshotCursor::default();
+        let mut initial = wire_snapshot();
+        initial["sequence"] = json!(45);
+        decode_snapshot(&mut initial, &mut cursor).unwrap();
+        assert_eq!(initial["sequence"], 1);
+        let mut delta = wire_snapshot();
+        delta.as_object_mut().unwrap().remove("members");
+        for (key, value) in [
+            ("membersVersion", json!(2)),
+            ("members", Value::Null),
+            ("selfId", json!("other")),
+        ] {
+            let mut invalid = delta.clone();
+            invalid[key] = value;
+            assert!(decode_snapshot(&mut invalid, &mut cursor).is_err());
+        }
+        decode_snapshot(&mut delta, &mut cursor).unwrap();
+        assert_eq!(delta["sequence"], 2);
+        assert!(delta.get("members").is_none());
     }
 
     #[tokio::test]
@@ -633,8 +688,8 @@ pub(crate) mod tests {
 
     #[test]
     fn snapshot_updates_reject_invalid_metadata_and_nested_values() {
-        let mut cursor = ChatCursor::default();
-        decode_snapshot(&mut wire_snapshot(), None, &mut cursor).unwrap();
+        let mut cursor = SnapshotCursor::default();
+        decode_snapshot(&mut wire_snapshot(), &mut cursor).unwrap();
         let mut invalid_member = wire_snapshot();
         invalid_member["members"][0] = json!(["host", "Host", "picture"]);
         let mut invalid_message = wire_snapshot();
@@ -668,7 +723,7 @@ pub(crate) mod tests {
             null_cursor,
         ] {
             assert!(
-                decode_snapshot(&mut event, Some("room"), &mut cursor).is_err(),
+                decode_snapshot(&mut event, &mut cursor).is_err(),
                 "accepted malformed update: {event}"
             );
             assert_eq!(cursor.last_id.as_deref(), Some("message"));
@@ -689,7 +744,7 @@ pub(crate) mod tests {
             let mut event = wire_snapshot();
             event["messages"][0]["time"] = time.clone();
             assert_eq!(
-                decode_snapshot(&mut event, Some("room"), &mut ChatCursor::default()).is_ok(),
+                decode_snapshot(&mut event, &mut SnapshotCursor::default()).is_ok(),
                 accepted,
                 "unexpected result for {time}"
             );
@@ -698,13 +753,13 @@ pub(crate) mod tests {
 
     #[test]
     fn snapshot_updates_preserve_avatar_omission_clear_and_member_departure() {
-        let mut cursor = ChatCursor::default();
+        let mut cursor = SnapshotCursor::default();
         let mut initial = wire_snapshot();
         initial["members"]
             .as_array_mut()
             .unwrap()
             .push(json!({"id":"leaving","name":"Leaving","avatar":"old picture"}));
-        decode_snapshot(&mut initial, None, &mut cursor).unwrap();
+        decode_snapshot(&mut initial, &mut cursor).unwrap();
         assert_eq!(initial["members"][0]["avatar"], "picture");
 
         let mut update = wire_snapshot();
@@ -714,7 +769,7 @@ pub(crate) mod tests {
             .remove("avatar");
         update["messagesAfter"] = json!("message");
         update["messages"] = json!([]);
-        decode_snapshot(&mut update, Some("room"), &mut cursor).unwrap();
+        decode_snapshot(&mut update, &mut cursor).unwrap();
         assert_eq!(
             update["members"],
             json!([{"id":"host","name":"Host"},{"id":"guest","name":"Guest","avatar":""}])

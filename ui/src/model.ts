@@ -6,7 +6,9 @@ export interface Member {
 
 export interface Snapshot {
   type: 'snapshot'
-  roomProtocol: 2
+  roomProtocol: 3
+  sequence: number
+  membersVersion: number
   roomId: string
   roomName: string
   ownerId: string
@@ -18,13 +20,14 @@ export interface Snapshot {
   messages: { id: string; authorId: string; authorName: string; text: string; time: number }[]
 }
 
-export type SnapshotUpdate = Snapshot & (
+export type SnapshotUpdate = Omit<Snapshot, 'members'> & { members?: Member[] } & (
   | { messagesAfter: string; retainedMessageCount: number }
   | { messagesAfter?: never; retainedMessageCount?: never }
 )
 
-export type LobbyEvent = (SnapshotUpdate | { type: 'error' | 'offline'; message: string }) & { sessionId: string }
-export interface Session { id: string; invite: string; isHost: boolean }
+export type RoomUpdate = SnapshotUpdate | { type: 'checkpoint'; sequence: number }
+export type LobbyEvent = (RoomUpdate | { type: 'error' | 'offline'; message: string }) & { sessionId: string }
+export interface Session { id: string; invite: string; sourceInvite?: string; isHost: boolean }
 export interface RecentRoom { hostId: string; nickname: string; invite: string; lastJoinedAt: number }
 
 export interface AudioSettings {

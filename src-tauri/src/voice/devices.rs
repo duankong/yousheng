@@ -1,8 +1,6 @@
-use std::collections::HashMap;
-
 use cpal::{
     traits::{DeviceTrait, HostTrait},
-    BuildStreamError, Device, SampleFormat, SupportedStreamConfig, SupportedStreamConfigRange,
+    Device, ErrorKind, SampleFormat, SupportedStreamConfig, SupportedStreamConfigRange,
 };
 use serde::Serialize;
 
@@ -48,7 +46,7 @@ pub struct AudioDevices {
     pub outputs: Vec<DeviceInfo>,
 }
 
-fn endpoints(input: bool) -> Result<Vec<(DeviceInfo, Device)>, String> {
+fn endpoints(input: bool) -> Result<Vec<DeviceInfo>, String> {
     let host = cpal::default_host();
     let devices = if input {
         host.input_devices()
@@ -56,32 +54,27 @@ fn endpoints(input: bool) -> Result<Vec<(DeviceInfo, Device)>, String> {
         host.output_devices()
     }
     .map_err(|error| error.to_string())?;
-    let mut seen = HashMap::<String, usize>::new();
     Ok(devices
         .filter_map(|device| {
-            let name = device.name().ok()?;
-            let ordinal = seen.entry(name.clone()).or_default();
-            *ordinal += 1;
-            let id = format!("{ordinal}:{name}");
-            Some((DeviceInfo { id, name }, device))
+            Some(DeviceInfo {
+                id: device.id().ok()?.to_string(),
+                name: device.description().ok()?.name().to_owned(),
+            })
         })
         .collect())
 }
 
 pub(super) fn enumerate() -> Result<AudioDevices, String> {
     Ok(AudioDevices {
-        inputs: endpoints(true)?.into_iter().map(|(info, _)| info).collect(),
-        outputs: endpoints(false)?
-            .into_iter()
-            .map(|(info, _)| info)
-            .collect(),
+        inputs: endpoints(true)?,
+        outputs: endpoints(false)?,
     })
 }
 
 pub(super) fn select(id: &str, input: bool) -> Result<Device, String> {
     let kind = if input { "麦克风" } else { "播放设备" };
+    let host = cpal::default_host();
     if id.is_empty() {
-        let host = cpal::default_host();
         let device = if input {
             host.default_input_device()
         } else {
@@ -89,10 +82,16 @@ pub(super) fn select(id: &str, input: bool) -> Result<Device, String> {
         };
         return device.ok_or_else(|| format!("系统没有可用的{kind}"));
     }
-    endpoints(input)?
-        .into_iter()
-        .find(|(info, _)| info.id == id)
-        .map(|(_, device)| device)
+    id.parse()
+        .ok()
+        .and_then(|id| host.device_by_id(&id))
+        .filter(|device| {
+            if input {
+                device.supports_input()
+            } else {
+                device.supports_output()
+            }
+        })
         .ok_or_else(|| format!("选定的{kind}已断开，请重新选择"))
 }
 
@@ -101,10 +100,13 @@ pub(super) fn select(id: &str, input: bool) -> Result<Device, String> {
 pub(super) fn open_stream<T>(
     device: &Device,
     input: bool,
-    mut build: impl FnMut(&SupportedStreamConfig) -> Result<T, BuildStreamError>,
+    mut build: impl FnMut(&SupportedStreamConfig) -> Result<T, cpal::Error>,
 ) -> Result<T, String> {
     let kind = if input { "麦克风" } else { "扬声器" };
-    let name = device.name().unwrap_or_else(|_| "未知设备".into());
+    let description = device.description().ok();
+    let name = description
+        .as_ref()
+        .map_or("未知设备", |device| device.name());
     let default = if input {
         device.default_input_config()
     } else {
@@ -114,7 +116,7 @@ pub(super) fn open_stream<T>(
     let describe = |error| format!("无法打开{kind}「{name}」：{error}");
     match build(&default) {
         Ok(stream) => return Ok(stream),
-        Err(BuildStreamError::StreamConfigNotSupported) => (),
+        Err(error) if error.kind() == ErrorKind::UnsupportedConfig => (),
         Err(other) => return Err(describe(other)),
     }
     let supported = if input {
@@ -126,7 +128,7 @@ pub(super) fn open_stream<T>(
     for config in fallback_configs(&default, supported) {
         match build(&config) {
             Ok(stream) => return Ok(stream),
-            Err(BuildStreamError::StreamConfigNotSupported) => continue,
+            Err(error) if error.kind() == ErrorKind::UnsupportedConfig => continue,
             Err(other) => return Err(describe(other)),
         }
     }
@@ -152,7 +154,7 @@ fn fallback_configs(
     configs.sort_by_key(|c| {
         (
             c.channels().abs_diff(default.channels()),
-            c.sample_rate().0.abs_diff(default.sample_rate().0),
+            c.sample_rate().abs_diff(default.sample_rate()),
             match c.sample_format() {
                 SampleFormat::F32 => 0,
                 SampleFormat::I32 => 1,
@@ -169,11 +171,11 @@ fn fallback_configs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cpal::{SampleRate, SupportedBufferSize};
+    use cpal::SupportedBufferSize;
 
     #[test]
     fn mono_usb_speaker_falls_back_to_i16_at_its_native_rate_before_u8() {
-        let native = SampleRate(48_000);
+        let native = 48_000;
         let range = |rate, format| {
             SupportedStreamConfigRange::new(1, rate, rate, SupportedBufferSize::Unknown, format)
         };
@@ -183,14 +185,14 @@ mod tests {
             vec![
                 range(native, SampleFormat::U8),
                 float,
-                range(SampleRate(44_100), SampleFormat::I16),
+                range(44_100, SampleFormat::I16),
                 range(native, SampleFormat::I16),
             ],
         );
         assert_eq!(
             fallback
                 .iter()
-                .map(|c| (c.channels(), c.sample_rate().0, c.sample_format()))
+                .map(|c| (c.channels(), c.sample_rate(), c.sample_format()))
                 .collect::<Vec<_>>(),
             [
                 (1, 48_000, SampleFormat::I16),

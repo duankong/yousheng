@@ -27,7 +27,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-pub(crate) const ROOM_PROTOCOL: u64 = 2;
+pub(crate) const ROOM_PROTOCOL: u64 = 3;
 const HANDOFF_IN_PROGRESS: &str = "房主正在切换房间，请稍后重试";
 const VOICE_SERVICE_FAILED: &str = "房主的语音服务已退出，请房主重新开启房间。文字聊天仍可使用。";
 const VOICE_CLEANUP_PENDING: &str = "正在清理上一条语音连接，完成后将自动恢复。文字聊天仍可使用。";
@@ -71,10 +71,16 @@ struct Core {
     invite: [u8; 32],
     chat: Chat,
     members: BTreeMap<String, Member>,
-    avatar_revision: u64,
+    members_version: u64,
     handoff: Arc<Mutex<()>>,
     // A late SFU kick must finish before the same identity can start voice again.
     pending: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct SentSnapshot {
+    members_version: Option<u64>,
+    last_message: Option<String>,
 }
 
 fn player_id(secret: &str) -> Result<String, &'static str> {
@@ -168,7 +174,7 @@ pub(crate) fn router_with_shutdown(
             invite: Sha256::digest(config.invite_key.as_bytes()).into(),
             chat: Chat::default(),
             members: BTreeMap::new(),
-            avatar_revision: 0,
+            members_version: 0,
             handoff: Arc::new(Mutex::new(())),
             pending: BTreeSet::new(),
         })),
@@ -229,6 +235,7 @@ enum Op {
         avatar: String,
     },
     RetryVoice,
+    Resync,
     Chat {
         room_id: String,
         text: String,
@@ -280,13 +287,12 @@ impl Core {
             })
             .transpose()?;
         let (tx, rx) = watch::channel(());
-        let avatar_revision =
-            if let Some(old) = self.members.get(&id).filter(|old| old.avatar == avatar) {
-                old.avatar_revision
-            } else {
-                self.avatar_revision += 1;
-                self.avatar_revision
-            };
+        self.members_version += 1;
+        let avatar_revision = self
+            .members
+            .get(&id)
+            .filter(|old| old.avatar == avatar)
+            .map_or(self.members_version, |old| old.avatar_revision);
         if id == self.owner {
             self.owner_nickname = name.into();
         }
@@ -305,59 +311,70 @@ impl Core {
         Ok((id, session, rx, old.and_then(|m| m.membership)))
     }
 
-    fn snapshot(
-        &self,
-        id: &str,
-        sent_avatar_revision: Option<u64>,
-        last_message: &mut Option<String>,
-    ) -> Value {
+    fn snapshot(&self, id: &str, sent: &mut SentSnapshot) -> Value {
         let mut snapshot = json!({
             "type":"snapshot", "roomProtocol":ROOM_PROTOCOL,
             "roomId":self.room_id, "roomName":format!("{} 的房间", self.owner_nickname),
             "ownerId":self.owner, "ownerNickname":self.owner_nickname, "selfId":id,
+            "membersVersion":self.members_version,
         });
-        snapshot["members"] = self
-            .members
-            .iter()
-            .map(|(id, m)| {
-                let mut member = json!({"id":id, "name":m.name});
-                if sent_avatar_revision.is_none_or(|sent| m.avatar_revision > sent) {
-                    member["avatar"] = json!(m.avatar);
-                }
-                member
-            })
-            .collect();
+        if sent.members_version != Some(self.members_version) {
+            snapshot["members"] = self
+                .members
+                .iter()
+                .map(|(id, m)| {
+                    let mut member = json!({"id":id, "name":m.name});
+                    if sent
+                        .members_version
+                        .is_none_or(|version| m.avatar_revision > version)
+                    {
+                        member["avatar"] = json!(m.avatar);
+                    }
+                    member
+                })
+                .collect();
+            sent.members_version = Some(self.members_version);
+        }
         let history = self.chat.history();
         let mut start = 0;
         // A missing or evicted cursor needs a full window.
-        if let Some(index) = last_message
+        if let Some(index) = sent
+            .last_message
             .as_deref()
             .and_then(|id| history.iter().rposition(|m| m.id == id))
         {
             snapshot["messagesAfter"] = json!(history[index].id);
             start = index + 1;
         }
-        *last_message = history.back().map(|m| m.id.clone());
+        sent.last_message = history.back().map(|m| m.id.clone());
         snapshot["messages"] = history.iter().skip(start).map(|m| json!(m)).collect();
         snapshot
     }
 
-    fn apply(&mut self, id: &str, op: Op) -> Result<(), &'static str> {
+    fn apply(&mut self, id: &str, op: Op, sent: &mut SentSnapshot) -> Result<(), &'static str> {
         match op {
             Op::Hello { .. } => return Err("已完成身份验证"),
             Op::Profile { nickname, avatar } => {
                 let name = player_profile::nickname(&nickname)?;
                 let member = self.members.get_mut(id).unwrap();
+                if member.name == name && member.avatar == avatar {
+                    return Ok(());
+                }
                 if member.avatar != avatar {
                     player_profile::validate_avatar(&avatar)?;
                     member.avatar = avatar;
-                    self.avatar_revision += 1;
-                    member.avatar_revision = self.avatar_revision;
+                    member.avatar_revision = self.members_version + 1;
                 }
+                self.members_version += 1;
                 member.name = name.into();
                 if id == self.owner {
                     self.owner_nickname = name.into();
                 }
+            }
+            Op::Resync => {
+                *sent = SentSnapshot::default();
+                self.members[id].dirty.send_replace(());
+                return Ok(());
             }
             Op::RetryVoice => {
                 if self.voice_cleanup_pending(id) {
@@ -474,8 +491,7 @@ async fn socket(mut ws: WebSocket, state: Shared) {
     };
     let mut sent_epoch = None;
     let mut retry_voice = false;
-    let mut sent_avatar_revision = None;
-    let mut last_message = None;
+    let mut sent = SentSnapshot::default();
     let period = Duration::from_secs(15);
     let mut heartbeat = interval_at(Instant::now() + period, period);
     let mut last_seen = Instant::now();
@@ -493,13 +509,14 @@ async fn socket(mut ws: WebSocket, state: Shared) {
                 let core = state.core.lock().await;
                 if !core.active(&id, session) { break; }
                 if *stop.borrow() { continue; }
-                let mut snapshot = core.snapshot(&id, sent_avatar_revision, &mut last_message);
+                // Include changes coalesced while waiting for the room lock.
+                dirty.mark_unchanged();
+                let mut snapshot = core.snapshot(&id, &mut sent);
                 if state.media.has_failed() {
                     snapshot["voiceUnavailable"] = json!(VOICE_SERVICE_FAILED);
                 } else if core.voice_cleanup_pending(&id) {
                     snapshot["voicePending"] = json!(VOICE_CLEANUP_PENDING);
                 }
-                sent_avatar_revision = Some(core.avatar_revision);
                 let member = &core.members[&id];
                 let epoch = member.membership.as_ref().map(|m| m.epoch.clone());
                 let voice = if epoch != sent_epoch || (retry_voice && epoch.is_some()) {
@@ -538,7 +555,7 @@ async fn socket(mut ws: WebSocket, state: Shared) {
                     if retry && state.media.has_failed() {
                         return Err(VOICE_SERVICE_FAILED);
                     }
-                    core.apply(&id, op)?;
+                    core.apply(&id, op, &mut sent)?;
                     retry_voice |= retry;
                     Ok(())
                 });
@@ -555,6 +572,7 @@ async fn socket(mut ws: WebSocket, state: Shared) {
     let mut core = state.core.lock().await;
     if core.active(&id, session) {
         let member = core.members.remove(&id).unwrap();
+        core.members_version += 1;
         if let Some(membership) = member.membership {
             media::cleanup(&state, &mut core, id, membership);
         }

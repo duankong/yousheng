@@ -1,6 +1,6 @@
 [package]
 name = "duipin"
-version = "0.2.13"
+version = "0.3.0"
 edition = "2021"
 description = "友声 GroveCall · Windows 游戏组队语音与房间聊天"
 
@@ -16,7 +16,7 @@ tauri-plugin-updater = "2"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 bytes = "1"
-cpal = "0.16"
+cpal = "0.18.2"
 crossbeam-queue = "0.3.12"
 futures-util = { version = "0.3", features = ["sink"] }
 hex = "0.4"

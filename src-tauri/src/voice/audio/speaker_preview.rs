@@ -63,7 +63,7 @@ pub(in crate::voice) fn prepare_on_device(
             format.sample_format(),
             open_preview,
             &device,
-            &format.config(),
+            format.config(),
             control.clone(),
             gain
         )
@@ -85,11 +85,11 @@ pub(in crate::voice) async fn wait_until_played(
 
 fn open_preview<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
-    config: &cpal::StreamConfig,
+    config: cpal::StreamConfig,
     control: Arc<CaptureControl>,
     gain: f32,
-) -> Result<(cpal::Stream, oneshot::Receiver<Instant>), cpal::BuildStreamError> {
-    let rate = config.sample_rate.0;
+) -> Result<(cpal::Stream, oneshot::Receiver<Instant>), cpal::Error> {
+    let rate = config.sample_rate;
     let channels = usize::from(config.channels);
     let mut tone = SpeakerTone::new(rate);
     tone.start(gain);
@@ -109,10 +109,7 @@ fn open_preview<T: SizedSample + FromSample<f32>>(
                 if let Some(finished) = finished.take() {
                     // Keep the stream until the device has played this final buffer.
                     let time = info.timestamp();
-                    let delay = time
-                        .playback
-                        .duration_since(&time.callback)
-                        .unwrap_or_default();
+                    let delay = time.playback.duration_since(time.callback);
                     let duration = Duration::from_secs_f64(frames_count as f64 / f64::from(rate));
                     let _ = finished.send(Instant::now() + delay + duration);
                 }

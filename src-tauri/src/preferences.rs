@@ -99,7 +99,12 @@ impl Profile {
         }
     }
 
-    pub fn remember_room(&self, host_id: &str, nickname: &str, invite: &str) -> Result<(), String> {
+    pub fn remember_room(
+        &self,
+        host_id: &str,
+        nickname: &str,
+        invite: &str,
+    ) -> Result<Vec<RecentRoom>, String> {
         let mut recent = self.room_history()?;
         recent.retain(|room| room.host_id != host_id);
         recent.insert(
@@ -115,7 +120,8 @@ impl Profile {
             },
         );
         recent.truncate(ROOM_HISTORY_LIMIT);
-        write_json(&self.directory.join("room-history.json"), &recent)
+        write_json(&self.directory.join("room-history.json"), &recent)?;
+        Ok(recent)
     }
 
     pub fn player_credential(&self, host: &str) -> String {
@@ -151,7 +157,12 @@ mod tests {
             ("host-b", "阿岚", "second-invite"),
             ("host-a", "小羽的新昵称", "new-invite"),
         ] {
-            profile.remember_room(host, name, invite).unwrap();
+            let saved = profile.remember_room(host, name, invite).unwrap();
+            assert_eq!(saved[0].invite, invite);
+            assert_eq!(
+                serde_json::json!(saved),
+                serde_json::json!(profile.room_history().unwrap())
+            );
         }
 
         let reopened = Profile::load(storage.path().into()).unwrap();

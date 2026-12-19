@@ -3,7 +3,7 @@ use std::{
     future::poll_fn,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     task::Poll,
     time::{Duration, Instant},
@@ -21,7 +21,7 @@ use livekit::webrtc::{
     native::apm::AudioProcessingModule,
 };
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{watch, Mutex as AsyncMutex, MutexGuard, Notify};
 
 use super::diagnostics::{CaptureTiming, MixerTiming, PlaybackTiming};
 use speaker_preview::SpeakerTone;
@@ -129,10 +129,7 @@ impl CaptureControl {
             return BLOCK;
         }
         let opened_at = self.started_at + Duration::from_nanos(state >> FLAG_BITS);
-        let before_open = opened_at.saturating_duration_since(block.captured_at);
-        (before_open.as_nanos() * u128::from(RATE))
-            .div_ceil(1_000_000_000)
-            .min(BLOCK as u128) as usize
+        block.samples_before(opened_at)
     }
 }
 
@@ -143,6 +140,15 @@ struct CaptureBlock {
     callback_at: Instant,
     #[cfg(test)]
     last_sample_at: Instant,
+}
+
+impl CaptureBlock {
+    fn samples_before(&self, at: Instant) -> usize {
+        let elapsed = at.saturating_duration_since(self.captured_at);
+        (elapsed.as_nanos() * u128::from(RATE))
+            .div_ceil(1_000_000_000)
+            .min(BLOCK as u128) as usize
+    }
 }
 
 struct CaptureQueue {
@@ -253,7 +259,7 @@ fn capture_packet_start(
     let reported_delay = if cfg!(windows) && timestamp.capture == cpal::StreamInstant::new(0, 0) {
         None
     } else {
-        timestamp.callback.duration_since(&timestamp.capture)
+        timestamp.callback.checked_duration_since(timestamp.capture)
     };
     let measured_start = reported_delay
         .filter(|&delay| delay >= packet_duration)
@@ -325,10 +331,7 @@ impl CaptureInput {
                 // Even the callback stamp can be invalid. Advance by the sample
                 // count and wait for a valid pair before inferring a clock reset.
                 capture = Some((expected, previous_callback));
-            } else if expected
-                .duration_since(&timestamp.capture)
-                .is_some_and(|overlap| overlap > CAPTURE_TIMESTAMP_TOLERANCE)
-            {
+            } else if expected.duration_since(timestamp.capture) > CAPTURE_TIMESTAMP_TOLERANCE {
                 capture = Some((expected, timestamp.callback));
                 let projected = cpal::InputStreamTimestamp {
                     capture: expected,
@@ -339,16 +342,12 @@ impl CaptureInput {
                 if plausible {
                     packet_start = start;
                 }
-            } else if timestamp
-                .capture
-                .duration_since(&expected)
-                .is_some_and(|gap| gap > CAPTURE_TIMESTAMP_TOLERANCE)
-            {
+            } else if timestamp.capture.duration_since(expected) > CAPTURE_TIMESTAMP_TOLERANCE {
                 self.framer.reset();
             }
         }
-        self.next_capture =
-            capture.and_then(|(start, callback)| Some((start.add(packet_duration)?, callback)));
+        self.next_capture = capture
+            .and_then(|(start, callback)| Some((start.checked_add(packet_duration)?, callback)));
 
         for (index, frame) in frames_in_packet.enumerate() {
             let sum = frame
@@ -385,6 +384,7 @@ const OUTPUT_READY: u8 = 2;
 struct StreamState {
     callbacks: AtomicU8,
     active: AtomicBool,
+    active_since: OnceLock<Instant>,
     fault: Mutex<Option<String>>,
     changed: Notify,
     call_changed: Option<Arc<Notify>>,
@@ -412,21 +412,34 @@ impl StreamState {
         self.active.load(Ordering::Acquire)
     }
 
+    async fn capture_source<'a, T>(&self, source: &'a AsyncMutex<T>) -> Option<MutexGuard<'a, T>> {
+        let guard = source.lock().await;
+        self.active().then_some(guard)
+    }
+
+    fn activate(&self) {
+        self.active_since.get_or_init(Instant::now);
+        self.active.store(true, Ordering::Release);
+    }
+
     fn set_active(&self, active: bool) {
         let fault = self.fault.lock().unwrap();
-        self.active.store(active, Ordering::Release);
+        if active {
+            self.activate();
+        } else {
+            self.active.store(false, Ordering::Release);
+        }
         if let (true, Some(preview), Some(error)) = (active, &self.preview, fault.as_deref()) {
             preview_status(preview, error);
         }
     }
 
-    fn activate_if_healthy(&self, configure: impl FnOnce()) -> Result<(), String> {
+    fn activate_if_healthy(&self) -> Result<(), String> {
         let fault = self.fault.lock().unwrap();
         if let Some(error) = fault.as_ref() {
             return Err(error.clone());
         }
-        configure();
-        self.active.store(true, Ordering::Release);
+        self.activate();
         Ok(())
     }
 
@@ -446,14 +459,14 @@ impl StreamState {
         }
     }
 
-    async fn wait_ready(&self) -> Result<(), String> {
+    async fn wait_ready(&self, required: u8) -> Result<(), String> {
         loop {
             {
                 let fault = self.fault.lock().unwrap();
                 if let Some(error) = fault.as_ref() {
                     return Err(error.clone());
                 }
-                if self.callbacks.load(Ordering::Acquire) == INPUT_READY | OUTPUT_READY {
+                if self.callbacks.load(Ordering::Acquire) & required == required {
                     return Ok(());
                 }
             }
@@ -462,24 +475,37 @@ impl StreamState {
     }
 }
 
-type ErrorCallback = Box<dyn FnMut(cpal::StreamError) + Send>;
+type ErrorCallback = Box<dyn FnMut(cpal::Error) + Send>;
 
-fn error_handler(state: &Arc<StreamState>, device: &'static str) -> ErrorCallback {
+fn error_handler(state: &Arc<StreamState>, output: bool) -> ErrorCallback {
     let state = state.clone();
-    Box::new(move |e| state.fail(format!("{device}已停止：{e}，请在声音设置中重新选择设备")))
+    Box::new(move |error| {
+        use cpal::ErrorKind::{DeviceChanged, RealtimeDenied, Xrun};
+        // CPAL continues delivering samples after a route change or overrun.
+        if matches!(error.kind(), DeviceChanged | RealtimeDenied | Xrun) {
+            return;
+        }
+        if output {
+            state.output_failed.store(true, Ordering::Relaxed);
+        }
+        let device = if output { "扬声器" } else { "麦克风" };
+        state.fail(format!(
+            "{device}已停止：{error}，请在声音设置中重新选择设备"
+        ))
+    })
 }
 
 fn capture<T: SizedSample>(
     device: &cpal::Device,
-    config: &cpal::StreamConfig,
+    config: cpal::StreamConfig,
     input: Arc<CaptureQueue>,
     state: Arc<StreamState>,
     err: ErrorCallback,
-) -> Result<cpal::Stream, cpal::BuildStreamError>
+) -> Result<cpal::Stream, cpal::Error>
 where
     f32: FromSample<T>,
 {
-    let mut capture = CaptureInput::new(usize::from(config.channels), config.sample_rate.0);
+    let mut capture = CaptureInput::new(usize::from(config.channels), config.sample_rate);
     let mut priority = devices::CallbackPriority::default();
     let mut first = true;
     device.build_input_stream(
@@ -574,19 +600,19 @@ impl Playback {
 
 fn play<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
-    config: &cpal::StreamConfig,
+    config: cpal::StreamConfig,
     mix: Arc<Mutex<Mixer>>,
     control: Arc<CaptureControl>,
     state: Arc<StreamState>,
     reference: Arc<ArrayQueue<ReferenceBlock>>,
     timing: Arc<PlaybackTiming>,
     err: ErrorCallback,
-) -> Result<cpal::Stream, cpal::BuildStreamError>
+) -> Result<cpal::Stream, cpal::Error>
 where
     f32: FromSample<T>,
 {
     let channels = usize::from(config.channels);
-    let device_rate = config.sample_rate.0;
+    let device_rate = config.sample_rate;
     let mut reference_framer = Framer::new(device_rate);
     let mut playback = Playback::new(device_rate);
     let mut tone = SpeakerTone::new(device_rate);
@@ -608,13 +634,7 @@ where
             }
             let packet_start = if control.echo.load(Ordering::Relaxed) {
                 let time = info.timestamp();
-                Some(
-                    callback_at
-                        + time
-                            .playback
-                            .duration_since(&time.callback)
-                            .unwrap_or_default(),
-                )
+                Some(callback_at + time.playback.duration_since(time.callback))
             } else {
                 reference_framer.reset();
                 None
@@ -670,7 +690,7 @@ where
 
 #[derive(Clone)]
 pub(super) struct CallAudio {
-    pub(super) source: NativeAudioSource,
+    pub(super) source: Arc<AsyncMutex<NativeAudioSource>>,
     pub(super) capture_timing: Arc<CaptureTiming>,
     pub(super) playback_timing: Arc<PlaybackTiming>,
 }
@@ -699,11 +719,13 @@ macro_rules! build_stream {
     ($format:expr, $build:ident, $($arg:expr),+) => {
         match $format {
             SampleFormat::F32 => $build::<f32>($($arg),+),
+            SampleFormat::F64 => $build::<f64>($($arg),+),
             SampleFormat::I16 => $build::<i16>($($arg),+),
+            SampleFormat::I24 => $build::<cpal::I24>($($arg),+),
             SampleFormat::I32 => $build::<i32>($($arg),+),
             SampleFormat::I64 => $build::<i64>($($arg),+),
             SampleFormat::U8 => $build::<u8>($($arg),+),
-            _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
+            _ => Err(cpal::ErrorKind::UnsupportedConfig.into()),
         }
     };
 }
@@ -769,32 +791,26 @@ impl PreparedAudioIo {
                 format.sample_format(),
                 capture,
                 &input,
-                &format.config(),
+                format.config(),
                 input_queue.clone(),
                 state.clone(),
-                error_handler(&state, "麦克风")
+                error_handler(&state, false)
             )
         })?;
         let output = if let Some(call) = &call {
             let output = devices::select(&prefs.output_device, false)?;
             let stream = devices::open_stream(&output, false, |format| {
-                let reported = state.clone();
-                let mut mark_failed = error_handler(&state, "扬声器");
-                let error: ErrorCallback = Box::new(move |error| {
-                    reported.output_failed.store(true, Ordering::Relaxed);
-                    mark_failed(error);
-                });
                 build_stream!(
                     format.sample_format(),
                     play,
                     &output,
-                    &format.config(),
+                    format.config(),
                     mix.clone(),
                     control.clone(),
                     state.clone(),
                     reference.clone(),
                     call.playback_timing.clone(),
-                    error
+                    error_handler(&state, true)
                 )
             })?;
             Some(stream)
@@ -826,17 +842,22 @@ impl PreparedAudioIo {
     }
 
     pub(super) async fn ready(&self) -> Result<(), String> {
-        tokio::time::timeout(Duration::from_secs(2), self.state.wait_ready())
+        let (required, timeout) = if self.output.is_some() {
+            (INPUT_READY | OUTPUT_READY, "等待麦克风和播放设备启动超时")
+        } else {
+            (INPUT_READY, "等待麦克风启动超时")
+        };
+        tokio::time::timeout(Duration::from_secs(2), self.state.wait_ready(required))
             .await
-            .map_err(|_| "等待麦克风和播放设备启动超时".to_owned())?
+            .map_err(|_| timeout.to_owned())?
     }
 
     pub(super) fn failure(&self) -> Option<String> {
         self.state.fault.lock().unwrap().clone()
     }
 
-    pub(super) fn activate_call(&self, configure: impl FnOnce()) -> Result<(), String> {
-        self.state.activate_if_healthy(configure)
+    pub(super) fn activate_call(&self) -> Result<(), String> {
+        self.state.activate_if_healthy()
     }
 
     pub(super) fn activate_preview(self) -> AudioIo {
@@ -856,10 +877,12 @@ impl PreparedAudioIo {
             reference,
             state,
         } = self;
-        let fault = state.clone();
+        let stream = state.clone();
         let worker = Task(tokio::spawn(async move {
-            if let Err(error) = process(&app, settings, control, call, capture, reference).await {
-                fault.fail(error);
+            if let Err(error) =
+                process(&app, settings, control, call, capture, reference, &stream).await
+            {
+                stream.fail(error);
             }
         }));
         AudioIo {
@@ -963,13 +986,26 @@ async fn process(
     call: Option<CallAudio>,
     input: Arc<CaptureQueue>,
     reference: Arc<ArrayQueue<ReferenceBlock>>,
+    stream: &StreamState,
 ) -> Result<(), String> {
+    let Some(&active_since) = stream.active_since.get() else {
+        return Ok(());
+    };
     let mut effects: Option<(bool, bool, AudioProcessingModule)> = None;
     let mut gate = Gate::default();
     let mut meter = Meter::default();
     let mut render_delay = 0_i128;
     loop {
         let mut block = input.recv().await;
+        if !stream.active() {
+            return Ok(());
+        }
+        // The first callback after activation can contain earlier hardware samples.
+        let before_start = block.samples_before(active_since);
+        if before_start == BLOCK {
+            continue;
+        }
+        block.samples[..before_start].fill(0);
         let worker_at = Instant::now();
         let echo = call.is_some() && control.echo.load(Ordering::Relaxed);
         let (noise, activation, input_gain, threshold) = {
@@ -1016,13 +1052,16 @@ async fn process(
         }
         let monitoring = control.monitor.load(Ordering::Relaxed);
         let blocked = if call.is_some() {
-            control.blocked_prefix(&block, Instant::now())
+            before_start.max(control.blocked_prefix(&block, Instant::now()))
         } else {
             0
         };
         let meter_level =
             process_capture_samples(apm, &mut block.samples, blocked, input_gain, monitoring)?;
         if let Some(call) = &call {
+            let Some(source) = stream.capture_source(&call.source).await else {
+                return Ok(());
+            };
             let activation_threshold = (activation && blocked < BLOCK).then_some(threshold);
             let level = activation_threshold.map_or(0, |_| {
                 if blocked == 0 {
@@ -1044,7 +1083,7 @@ async fn process(
                 samples_per_channel: BLOCK as u32,
             };
             let submitted_at = Instant::now();
-            call.source
+            source
                 .capture_frame(&frame)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1076,9 +1115,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_preview_waits_for_input_only_and_propagates_startup_failure() {
+        let state = StreamState::default();
+        let ready = state.wait_ready(INPUT_READY);
+        tokio::pin!(ready);
+        assert!(futures_util::poll!(&mut ready).is_pending());
+        state.callback(INPUT_READY);
+        assert_eq!(ready.await, Ok(()));
+
+        let failed = StreamState::default();
+        failed.fail("input failed".into());
+        failed.callback(INPUT_READY);
+        assert_eq!(
+            failed.wait_ready(INPUT_READY).await,
+            Err("input failed".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retired_worker_cannot_submit_queued_audio_after_a_source_handoff() {
+        let state = StreamState::default();
+        state.set_active(true);
+        let source = tokio::sync::Mutex::new(Vec::new());
+        let switching = source.lock().await;
+        let old = async {
+            for sample in 0..CAPTURE_QUEUE_BLOCKS {
+                let Some(mut sink) = state.capture_source(&source).await else {
+                    return;
+                };
+                sink.push(sample);
+            }
+        };
+        tokio::pin!(old);
+        assert!(futures_util::poll!(&mut old).is_pending());
+        state.set_active(false);
+        drop(switching);
+        old.await;
+        assert!(source.lock().await.is_empty());
+    }
+
+    #[test]
+    fn a_new_stream_excludes_only_the_samples_before_activation() {
+        let state = StreamState::default();
+        state.set_active(true);
+        let start = *state.active_since.get().unwrap();
+        for (age, blocked) in [(15, BLOCK), (5, BLOCK / 2), (0, 0)] {
+            let block = CaptureBlock {
+                samples: [123; BLOCK],
+                captured_at: start - Duration::from_millis(age),
+                ready_at: start,
+                callback_at: start,
+                last_sample_at: start,
+            };
+            assert_eq!(block.samples_before(start), blocked);
+        }
+    }
+
+    #[tokio::test]
     async fn both_stream_callbacks_are_required_and_startup_faults_win() {
         let state = StreamState::default();
-        let ready = state.wait_ready();
+        let ready = state.wait_ready(INPUT_READY | OUTPUT_READY);
         tokio::pin!(ready);
         assert!(futures_util::poll!(&mut ready).is_pending());
         state.callback(INPUT_READY);
@@ -1090,11 +1186,11 @@ mod tests {
         let working = StreamState::default();
         working.callback(OUTPUT_READY);
         working.callback(INPUT_READY);
-        assert_eq!(working.wait_ready().await, Ok(()));
+        assert_eq!(working.wait_ready(INPUT_READY | OUTPUT_READY).await, Ok(()));
         assert!(!working.active());
         working.fail("WASAPI failed after its first output callback".into());
         assert_eq!(
-            working.activate_if_healthy(|| panic!("faulted device settings were applied")),
+            working.activate_if_healthy(),
             Err("WASAPI failed after its first output callback".into())
         );
         assert!(!working.active());
@@ -1130,15 +1226,19 @@ mod tests {
 
     #[test]
     fn failed_output_rejects_speaker_preview_requests() {
-        let state = StreamState::default();
+        let state = Arc::new(StreamState::default());
         state.set_active(true);
+        let mut report = error_handler(&state, true);
+        report(cpal::ErrorKind::Xrun.into());
+        assert!(state.fault.lock().unwrap().is_none());
         assert!(state.request_speaker(0.5));
         assert_eq!(
             state.speaker_preview.swap(0, Ordering::Relaxed),
             0.5f32.to_bits()
         );
 
-        state.output_failed.store(true, Ordering::Relaxed);
+        report(cpal::ErrorKind::DeviceNotAvailable.into());
+        assert!(state.fault.lock().unwrap().is_some());
         assert!(!state.request_speaker(0.5));
         assert_eq!(state.speaker_preview.load(Ordering::Relaxed), 0);
     }
@@ -1161,7 +1261,7 @@ mod tests {
                 format.sample_format(),
                 play,
                 &device,
-                &format.config(),
+                format.config(),
                 mix.clone(),
                 control.clone(),
                 state.clone(),
@@ -1197,7 +1297,7 @@ mod tests {
                 format.sample_format(),
                 capture,
                 &device,
-                &format.config(),
+                format.config(),
                 queue.clone(),
                 state.clone(),
                 Box::new(|err| eprintln!("capture probe: {err}"))
@@ -1294,7 +1394,9 @@ mod tests {
         let capture_times = [
             cpal::StreamInstant::new(100, 1),
             device_callback,
-            device_callback.sub(Duration::from_millis(1)).unwrap(),
+            device_callback
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
             #[cfg(windows)]
             cpal::StreamInstant::new(0, 0),
         ];
@@ -1311,7 +1413,7 @@ mod tests {
         let reported = Duration::from_millis(35);
         let timestamp = cpal::InputStreamTimestamp {
             callback: device_callback,
-            capture: device_callback.sub(reported).unwrap(),
+            capture: device_callback.checked_sub(reported).unwrap(),
         };
         assert_eq!(
             capture_packet_start(callback, timestamp, duration),

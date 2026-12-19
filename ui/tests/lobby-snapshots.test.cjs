@@ -24,6 +24,8 @@ async function createLobby(overrides = {}) {
   const handlers = new Map()
   const openings = []
   const chats = []
+  const calls = []
+  const sequences = new Map()
   const commands = {
     get_preferences: () => ({ nickname: '' }),
     take_invite: () => null,
@@ -48,7 +50,10 @@ async function createLobby(overrides = {}) {
     vue: { ...vue, onMounted: callback => { mounted = callback }, onBeforeUnmount() {} },
     '@tauri-apps/api/core': {
       isTauri: () => true,
-      invoke: async (command, args) => commands[command](args),
+      invoke: async (command, args) => {
+        calls.push({ command, args })
+        return commands[command](args)
+      },
     },
     '@tauri-apps/api/event': {
       listen: async (name, callback) => {
@@ -65,6 +70,7 @@ async function createLobby(overrides = {}) {
   return {
     lobby,
     chats,
+    calls,
     chat() {
       const { useChat } = feature('useChat', modules)
       const chat = useChat(lobby.session, lobby.snapshot, () => !lobby.active.value || lobby.busy.value, lobby.error)
@@ -74,15 +80,25 @@ async function createLobby(overrides = {}) {
     open(invite, confirmedHostSessionId) {
       const connected = lobby.connect(invite, confirmedHostSessionId)
       const { id, args, reply } = openings.at(-1)
+      sequences.set(id, 1)
       return {
         id,
         args,
         connected,
-        accept: snapshot => reply.resolve({ id, isHost: !invite, invite: invite ?? 'local', snapshot }),
+        accept: (snapshot, extra = {}) => reply.resolve({
+          id, isHost: !invite, invite: invite ?? 'local', snapshot: { sequence: 1, ...snapshot }, ...extra,
+        }),
         reject: reply.reject,
       }
     },
-    emit: (sessionId, event) => handlers.get('lobby-event')({ ...event, sessionId }),
+    emit(sessionId, event) {
+      if (event.type === 'snapshot') {
+        const sequence = event.sequence ?? sequences.get(sessionId) + 1
+        sequences.set(sessionId, Math.max(sequence, sequences.get(sessionId)))
+        event = { ...event, sequence }
+      }
+      handlers.get('lobby-event')({ ...event, sessionId })
+    },
     push: (name, payload) => handlers.get(name)(payload),
   }
 }
@@ -93,25 +109,205 @@ function message(index) {
 
 function snapshot(messages, members = [{ id: 'host', name: 'Host', avatar: 'picture' }]) {
   return {
-    type: 'snapshot', roomProtocol: 2, roomId: 'room', roomName: 'Room',
+    type: 'snapshot', roomProtocol: 3, roomId: 'room', roomName: 'Room', membersVersion: 1,
     ownerId: 'host', ownerNickname: 'Host', selfId: 'host',
     members, messages,
   }
 }
 
-test('early room events merge chat and avatars before the command returns', async () => {
-  const { lobby, open, emit } = await createLobby()
+function chatDelta(sequence) {
+  const { members, ...update } = snapshot([message(sequence)])
+  return { ...update, sequence, messagesAfter: String(sequence - 1), retainedMessageCount: sequence }
+}
+
+test('early deltas merge in order using only the reply as their baseline', async () => {
+  const { lobby, open, emit, chats } = await createLobby()
   const opening = open()
   const baseline = snapshot([message(1)])
-  emit(opening.id, baseline)
+  emit(opening.id, { ...snapshot([]), sequence: 1 })
+  emit(opening.id, { ...chatDelta(3), membersVersion: 2, voiceUnavailable: 'down' })
   emit(opening.id, {
     ...snapshot([message(2)], [{ id: 'host', name: 'Renamed' }]),
-    messagesAfter: '1', retainedMessageCount: 2,
+    sequence: 2, membersVersion: 2, messagesAfter: '1', retainedMessageCount: 2,
   })
   opening.accept(baseline)
   assert.equal(await opening.connected, true)
-  assert.deepEqual(lobby.snapshot.value.messages, [message(1), message(2)])
+  assert.deepEqual(lobby.snapshot.value.messages, [message(1), message(2), message(3)])
   assert.deepEqual(lobby.snapshot.value.members, [{ id: 'host', name: 'Renamed', avatar: 'picture' }])
+  assert.equal(lobby.voice.value.message, 'down')
+  assert.equal(chats.length, 0)
+})
+
+test('chat and voice updates reuse the roster, late frames cannot undo changes', async () => {
+  const { lobby, open, emit } = await createLobby()
+  const room = open()
+  room.accept(snapshot([message(1)]))
+  await room.connected
+  const members = lobby.snapshot.value.members
+  emit(room.id, chatDelta(2))
+  emit(room.id, { ...chatDelta(3), voicePending: 'cleaning' })
+  assert.equal(lobby.snapshot.value.members, members)
+  emit(room.id, { ...snapshot([message(1)]), sequence: 1 })
+  assert.equal(lobby.snapshot.value.messages.at(-1).id, '3')
+  assert.equal(lobby.voice.value.message, 'cleaning')
+})
+
+test('a gap requests one complete snapshot and resumes chat, roster and voice', async () => {
+  const { lobby, open, emit, chats } = await createLobby()
+  const room = open('invite')
+  emit(room.id, chatDelta(3))
+  room.accept(snapshot([message(1)]))
+  await room.connected
+  emit(room.id, { ...chatDelta(4), membersVersion: 2, voiceUnavailable: 'down' })
+  assert.deepEqual(chats.map(call => call.args), [{ sessionId: room.id, action: { type: 'resync' } }])
+  const members = [{ id: 'host', name: 'Renamed', avatar: '' }]
+  emit(room.id, { ...snapshot([1, 2, 3, 4].map(message), members), membersVersion: 2, voiceUnavailable: 'down' })
+  chats[0].reject('late error')
+  await new Promise(setImmediate)
+  assert.equal(lobby.error.value, '')
+  assert.equal(lobby.voice.value.message, 'down')
+  assert.deepEqual(lobby.snapshot.value.members, members)
+  emit(room.id, { ...chatDelta(5), sequence: 6, membersVersion: 2 })
+  assert.deepEqual(lobby.snapshot.value.messages, [1, 2, 3, 4, 5].map(message))
+})
+
+test('a full queue drains a late baseline before trimming, even before admission', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const early of [false, true]) {
+    const { lobby, open, emit, chats } = await createLobby()
+    const room = open('invite')
+    const admit = async () => {
+      room.accept(snapshot([message(1)]))
+      await room.connected
+    }
+    if (!early) await admit()
+    for (let i = 4; i <= 67; i++) emit(room.id, chatDelta(i))
+    emit(room.id, { ...snapshot([1, 2, 3].map(message)), sequence: 3 })
+    if (early) await admit()
+    assert.equal(lobby.snapshot.value.sequence, 67)
+    assert.deepEqual(lobby.snapshot.value.messages, Array.from({ length: 67 }, (_, i) => message(i + 1)))
+    assert.equal(chats.length, early ? 0 : 1)
+    t.mock.timers.tick(15_000)
+    assert.equal(lobby.error.value, '')
+  }
+})
+
+test('failed recovery stays bounded until the gap closes, then a new gap can recover', async () => {
+  const { lobby, open, emit, chats } = await createLobby()
+  const room = open('invite')
+  room.accept(snapshot([message(1)]))
+  await room.connected
+  for (let i = 3; i <= 13; i++) {
+    emit(room.id, chatDelta(i))
+    chats.at(-1).reject('failed')
+    await new Promise(setImmediate)
+    assert.match(lobby.error.value, /重新加入/)
+  }
+  assert.equal(chats.length, 1)
+  emit(room.id, chatDelta(2))
+  assert.equal(lobby.snapshot.value.sequence, 13)
+  assert.equal(lobby.error.value, '')
+  emit(room.id, chatDelta(15))
+  assert.equal(chats.length, 2)
+  emit(room.id, chatDelta(14))
+  assert.equal(lobby.snapshot.value.sequence, 15)
+})
+
+test('a checkpoint detects a lost final frame without disturbing a current room', async () => {
+  const { lobby, open, emit, chats } = await createLobby()
+  const room = open('invite')
+  room.accept(snapshot([message(1)]))
+  await room.connected
+  const initial = lobby.snapshot.value
+  emit(room.id, { type: 'checkpoint', sequence: 1 })
+  emit('old', { type: 'checkpoint', sequence: 9 })
+  assert.equal(lobby.snapshot.value, initial)
+  assert.equal(lobby.error.value, '')
+  assert.equal(chats.length, 0)
+  emit(room.id, { type: 'checkpoint', sequence: 2 })
+  emit(room.id, { type: 'checkpoint', sequence: 2 })
+  assert.deepEqual(chats.map(call => call.args), [{ sessionId: room.id, action: { type: 'resync' } }])
+  emit(room.id, { ...snapshot([message(1), message(2)]), sequence: 3, voiceUnavailable: 'down' })
+  emit(room.id, { type: 'checkpoint', sequence: 2 })
+  assert.equal(lobby.snapshot.value.messages.at(-1).id, '2')
+  assert.equal(lobby.voice.value.message, 'down')
+  assert.equal(chats.length, 1)
+})
+
+test('an early checkpoint survives admission and a lost resync stops at the timeout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { lobby, open, emit, chats } = await createLobby()
+  const room = open()
+  emit(room.id, { type: 'checkpoint', sequence: 2 })
+  room.accept(snapshot([message(1)]))
+  await room.connected
+  assert.equal(chats.length, 1)
+  chats[0].resolve()
+  await new Promise(setImmediate)
+  emit(room.id, { type: 'checkpoint', sequence: 3 })
+  t.mock.timers.tick(15_000)
+  emit(room.id, { type: 'checkpoint', sequence: 3 })
+  assert.match(lobby.error.value, /重新加入/)
+  assert.equal(chats.length, 1)
+  emit(room.id, chatDelta(2))
+  emit(room.id, { ...snapshot([message(1), message(2)]), sequence: 3 })
+  assert.equal(lobby.error.value, '')
+  assert.equal(lobby.snapshot.value.sequence, 3)
+})
+
+test('missing roster updates trigger recovery even with contiguous chat', async () => {
+  const { lobby, open, emit, chats } = await createLobby()
+  const room = open('invite')
+  room.accept(snapshot([message(1)]))
+  await room.connected
+  emit(room.id, { ...chatDelta(2), membersVersion: 2 })
+  chats[0].reject('failed')
+  await new Promise(setImmediate)
+  assert.match(lobby.error.value, /重新加入/)
+  emit(room.id, { ...chatDelta(3), membersVersion: 2 })
+  assert.equal(chats.length, 1)
+  emit(room.id, { ...snapshot([1, 2, 3].map(message)), sequence: 4, membersVersion: 2 })
+  assert.equal(lobby.error.value, '')
+  emit(room.id, { ...chatDelta(5), sequence: 6, membersVersion: 2 })
+  assert.equal(chats.length, 2)
+  const next = open('next')
+  next.accept(snapshot([]))
+  await next.connected
+  chats[1].reject('late error')
+  await new Promise(setImmediate)
+  assert.equal(lobby.error.value, '')
+})
+
+test('a late recovery frame drains newer deltas and detects a second gap', async () => {
+  const { lobby, open, emit, chats } = await createLobby()
+  const room = open('invite')
+  room.accept(snapshot([message(1)]))
+  await room.connected
+  emit(room.id, chatDelta(3))
+  emit(room.id, { ...chatDelta(4), sequence: 5 })
+  emit(room.id, { ...chatDelta(6), sequence: 7 })
+  assert.equal(chats.length, 1)
+  emit(room.id, { ...snapshot([1, 2, 3].map(message)), sequence: 4 })
+  assert.deepEqual(lobby.snapshot.value.messages, [1, 2, 3, 4].map(message))
+  assert.equal(chats.length, 2)
+  emit(room.id, { ...chatDelta(5), sequence: 6 })
+  assert.deepEqual(lobby.snapshot.value.messages, [1, 2, 3, 4, 5, 6].map(message))
+})
+
+test('an acknowledged resync that never arrives times out and can recover late', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { lobby, open, emit, chats } = await createLobby()
+  const room = open('invite')
+  room.accept(snapshot([message(1)]))
+  await room.connected
+  emit(room.id, chatDelta(3))
+  chats[0].resolve()
+  await new Promise(setImmediate)
+  t.mock.timers.tick(30_000)
+  assert.match(lobby.error.value, /重新加入/)
+  emit(room.id, snapshot([1, 2, 3].map(message)))
+  assert.equal(lobby.error.value, '')
+  assert.equal(lobby.snapshot.value.messages.length, 3)
 })
 
 test('a reply-first room tolerates its full event and reuses chat on metadata-only updates', async () => {
@@ -120,7 +316,7 @@ test('a reply-first room tolerates its full event and reuses chat on metadata-on
   const baseline = snapshot([message(1)])
   opening.accept(baseline)
   assert.equal(await opening.connected, true)
-  emit(opening.id, baseline)
+  emit(opening.id, { ...baseline, sequence: 1 })
   const messages = lobby.snapshot.value.messages
   emit(opening.id, {
     ...snapshot([], [{ id: 'host', name: 'Host', avatar: '' }]),
@@ -131,7 +327,7 @@ test('a reply-first room tolerates its full event and reuses chat on metadata-on
 })
 
 test('chat rolls over at the Rust-supplied length and a full snapshot can resync it', async () => {
-  const { lobby, open, emit } = await createLobby()
+  const { lobby, open, emit, chats } = await createLobby()
   const opening = open()
   opening.accept(snapshot(Array.from({ length: 100 }, (_, index) => message(index))))
   await opening.connected
@@ -143,6 +339,7 @@ test('chat rolls over at the Rust-supplied length and a full snapshot can resync
   assert.equal(lobby.snapshot.value.messages[0].id, '2')
   assert.equal(lobby.snapshot.value.messages.at(-1).id, '101')
   emit(opening.id, { ...snapshot([message(102)]), messagesAfter: 'old', retainedMessageCount: 100 })
+  assert.equal(chats[0].args.action.type, 'resync')
   assert.equal(lobby.snapshot.value.messages.at(-1).id, '101')
   emit(opening.id, snapshot([message(103)]))
   assert.deepEqual(lobby.snapshot.value.messages, [message(103)])
@@ -167,6 +364,33 @@ test('the old session cannot update the new one and early offline beats acceptan
   assert.equal(await lost.connected, false)
   assert.equal(lobby.offline.value, 'Closed before the reply')
   assert.equal(lobby.snapshot.value, undefined)
+})
+
+test('a committed history supersedes a late startup read even if the room closes before the reply', async () => {
+  const startup = Promise.withResolvers()
+  const { lobby, open, emit, calls } = await createLobby({ list_room_history: () => startup.promise })
+  const recent = [{ hostId: 'host', nickname: 'Host', invite: 'fresh', lastJoinedAt: 10 }]
+  const joined = open('old')
+  emit(joined.id, { type: 'offline', message: 'Closed before the reply' })
+  joined.accept(snapshot([]), { invite: 'fresh', history: recent })
+  assert.equal(await joined.connected, false)
+  startup.resolve([])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(lobby.history.value, recent)
+  assert.equal(lobby.historyLoading.value, false)
+  assert.equal(calls.filter(c => c.command === 'list_room_history').length, 1)
+})
+
+test('joining shares the confirmed invitation even if saving history fails', async () => {
+  const { lobby, open, calls } = await createLobby()
+  const joined = open('old')
+  joined.accept(snapshot([]), { invite: 'fresh', historyError: 'disk full' })
+  assert.equal(await joined.connected, true)
+  assert.equal(lobby.session.value.invite, 'fresh')
+  assert.equal(lobby.session.value.sourceInvite, 'old')
+  assert.equal(lobby.error.value, 'disk full')
+  assert.deepEqual(lobby.history.value, [])
+  assert.equal(calls.filter(c => c.command === 'list_room_history').length, 1)
 })
 
 test('a cancelled join leaves the active room in place and ignores candidate events', async () => {

@@ -27,7 +27,8 @@ function refreshDay() {
   midnightTimer = window.setTimeout(refreshDay, midnight - now)
 }
 
-const authors = computed(() => new Map(props.snapshot.members.map(member => [member.id, member])))
+const members = computed(() => props.snapshot.members)
+const authors = computed(() => new Map(members.value.map(member => [member.id, member])))
 const roomAction = computed(() => props.host ? '关闭房间' : '退出房间')
 const messages = computed(() => {
   let previousDay = ''

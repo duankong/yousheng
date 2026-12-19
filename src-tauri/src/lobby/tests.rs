@@ -6,7 +6,7 @@ const INVITE: &str = "this-test-invite-is-public";
 
 fn hello(secret: char, name: &str) -> Value {
     json!({
-        "type":"hello", "roomProtocol":2, "inviteKey":INVITE,
+        "type":"hello", "roomProtocol":ROOM_PROTOCOL, "inviteKey":INVITE,
         "identity":secret.to_string().repeat(64), "nickname":name,
     })
 }
@@ -123,7 +123,7 @@ async fn guest_enters_the_hosts_only_room_without_a_second_join() {
     let room = TestRoom::start(config()).await;
     let (mut host, host_state) = room.login('a', "主机").await;
     assert_eq!(host_state["roomName"], "主机 的房间");
-    assert_eq!(host_state["roomProtocol"], 2);
+    assert_eq!(host_state["roomProtocol"], ROOM_PROTOCOL);
     assert_eq!(host_state["members"].as_array().unwrap().len(), 1);
     assert!(host_state.get("channels").is_none());
     assert!(timeout(Duration::from_millis(120), host.next())
@@ -141,6 +141,79 @@ async fn guest_enters_the_hosts_only_room_without_a_second_join() {
     let received = read(&mut host).await;
     assert_eq!(received["messages"][0]["text"], "你好");
     assert_eq!(received["messages"][0]["authorId"], guest_state["selfId"]);
+    assert!(received.get("members").is_none());
+    assert_eq!(received["membersVersion"], guest_state["membersVersion"]);
+    let own_chat = read(&mut guest).await;
+    assert!(own_chat.get("members").is_none());
+
+    send_op(&mut guest, json!({"type":"resync","requestId":7})).await;
+    assert_eq!(
+        read(&mut guest).await,
+        json!({"type":"result","requestId":7,"error":null})
+    );
+    let restored = read(&mut guest).await;
+    assert_eq!(restored["members"], guest_state["members"]);
+    assert_eq!(restored["messages"], received["messages"]);
+    assert!(restored.get("messagesAfter").is_none());
+    send_op(&mut host, json!({"type":"chat","roomId":id,"text":"收到"})).await;
+    for socket in [&mut host, &mut guest] {
+        let delta = read(socket).await;
+        assert!(delta.get("members").is_none());
+        assert_eq!(delta["messagesAfter"], received["messages"][0]["id"]);
+        assert_eq!(delta["messages"][0]["text"], "收到");
+    }
+}
+
+#[tokio::test]
+async fn coalesced_profile_changes_and_relogin_use_each_receivers_last_roster() {
+    let room = TestRoom::start(config()).await;
+    let (mut host, _) = room.login('a', "主机").await;
+    let (_guest, initial) = room.login('b', "好友").await;
+    token(&mut host).await;
+    let guest = initial["selfId"].as_str().unwrap();
+    let guest_member = |snapshot: &Value| {
+        snapshot["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == guest)
+            .unwrap()
+            .clone()
+    };
+
+    // The real socket cannot read changes until all three notifications coalesce.
+    let mut core = room.control.core.lock().await;
+    let mut fast = SentSnapshot::default();
+    core.snapshot(guest, &mut fast);
+    let portrait = jpeg_url(include_bytes!("test-avatar.jpg"));
+    for name in ["好友", "改名"] {
+        let profile = Op::Profile {
+            nickname: name.into(),
+            avatar: portrait.clone(),
+        };
+        core.apply(guest, profile, &mut fast).unwrap();
+        let member = guest_member(&core.snapshot(guest, &mut fast));
+        assert_eq!(member["name"], name);
+        assert_eq!(member.get("avatar").is_some(), name == "好友");
+    }
+    let chat = Op::Chat {
+        room_id: core.room_id.clone(),
+        text: "你好".into(),
+    };
+    core.apply(guest, chat, &mut fast).unwrap();
+    assert!(core.snapshot(guest, &mut fast).get("members").is_none());
+    drop(core);
+    let merged = read(&mut host).await;
+    assert_eq!(merged["messages"][0]["authorName"], "改名");
+    assert_eq!(guest_member(&merged)["avatar"], portrait);
+    assert_eq!(guest_member(&merged)["name"], "改名");
+
+    let (_rejoined, fresh) = room.login('b', "重连").await;
+    let replaced = guest_member(&read(&mut host).await);
+    assert_eq!(replaced["name"], "重连");
+    assert_eq!(replaced["avatar"], "");
+    assert_eq!(guest_member(&fresh), replaced);
+    assert_eq!(fresh["messages"], merged["messages"]);
 }
 
 #[tokio::test]
@@ -178,7 +251,8 @@ async fn unsupported_versions_and_invalid_avatars_leave_existing_members_connect
     .await;
     let after = read(&mut host).await;
     assert_eq!(after["ownerNickname"], "主机");
-    assert_eq!(after["members"].as_array().unwrap().len(), 1);
+    assert_eq!(after["membersVersion"], initial["membersVersion"]);
+    assert!(after.get("members").is_none());
     assert_eq!(after["messages"][0]["text"], "仍在线");
 }
 
@@ -201,6 +275,7 @@ async fn chat_is_bounded_and_updates_only_send_new_messages() {
         )
         .await;
         let delta = read(&mut host).await;
+        assert!(delta.get("members").is_none());
         assert_eq!(delta["messagesAfter"], previous);
         assert_eq!(delta["messages"].as_array().unwrap().len(), 1);
         previous = delta["messages"][0]["id"].clone();
@@ -330,11 +405,13 @@ async fn target_socket_waits_to_publish_the_candidate_until_host_handoff_is_auth
         })
         .await
         .unwrap();
-    let accepted = candidate
+    let mut accepted = candidate
         .admit(hello('c', "已确认的访客"), &diagnostics)
         .await
         .unwrap();
-    assert_eq!(accepted.snapshot()["members"].as_array().unwrap().len(), 2);
+    let initial = accepted.take_snapshot();
+    assert_eq!(initial["members"].as_array().unwrap().len(), 2);
+    assert_eq!(initial["sequence"], 1);
     assert_eq!(read(&mut target_host).await["type"], "snapshot");
     assert!(read(&mut target_host).await["token"].is_string());
     authorization.stop();
@@ -370,7 +447,8 @@ async fn reserved_empty_host_rejects_new_admissions_and_reopens_on_target_failur
         Value::Null
     );
     let snapshot = event(&mut host, |v| v["messages"][0]["text"] == "仍在线").await;
-    assert_eq!(snapshot["members"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["membersVersion"], initial["membersVersion"]);
+    assert!(snapshot.get("members").is_none());
     assert_eq!(
         read(&mut arriving).await,
         json!({"type":"error","message":"房主正在切换房间，请稍后重试"})
@@ -449,8 +527,9 @@ async fn reciprocal_host_handoffs_fail_promptly_and_keep_both_rooms() {
         );
         let snapshot = event(host, |v| v["type"] == "snapshot").await;
         assert_eq!(snapshot["roomId"], initial["roomId"]);
-        assert_eq!(snapshot["members"].as_array().unwrap().len(), 1);
-        assert_eq!(snapshot["members"][0]["id"], initial["selfId"]);
+        assert_eq!(snapshot["membersVersion"], initial["membersVersion"]);
+        assert_eq!(snapshot["selfId"], initial["selfId"]);
+        assert!(snapshot.get("members").is_none());
         let (_guest, admitted) = room.login('c', "后来加入的朋友").await;
         assert_eq!(admitted["members"].as_array().unwrap().len(), 2);
     }
@@ -841,11 +920,7 @@ async fn two_sockets_observe_profile_changes_without_interrupting_voice_or_chat(
         let remote = read(&mut host).await;
         assert_eq!(remote["messages"][0]["authorId"], *guest_id);
         assert_eq!(remote["messages"][0]["authorName"], "新昵称");
-        assert!(remote["members"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|m| m.get("avatar").is_none()));
+        assert!(remote.get("members").is_none());
     }
     send_op(
         &mut host,
@@ -901,7 +976,7 @@ async fn voice_service_failure_revokes_media_and_preserves_room_chat() {
     for socket in [&mut host, &mut guest] {
         let snapshot = event(socket, |v| v["voiceUnavailable"] == message).await;
         assert_eq!(snapshot["roomId"], *room_id);
-        assert_eq!(snapshot["members"].as_array().unwrap().len(), 2);
+        assert!(snapshot.get("members").is_none());
         assert_eq!(
             event(socket, |v| v["type"] == "voice").await,
             json!({"type":"voice","roomId":room_id,"token":null})

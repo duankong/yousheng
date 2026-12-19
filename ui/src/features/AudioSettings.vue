@@ -19,11 +19,14 @@ const deviceFields = [
   { key: 'inputDevice', list: 'inputs', label: '输入设备', icon: Mic },
   { key: 'outputDevice', list: 'outputs', label: '输出设备', icon: Volume2 },
 ] as const
+type DeviceKey = typeof deviceFields[number]['key']
+const firstDevice = ref<{ key: DeviceKey; id: string }>()
 function deviceOptions(endpoints: Devices['inputs']) {
   const options = [{ id: '', name: '系统默认设备' }]
   const originalNames = new Set(endpoints.map(item => item.name))
   const seen = new Map([[options[0].name, 1]])
-  for (const { id, name } of endpoints) {
+  const sorted = [...endpoints].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+  for (const { id, name } of sorted) {
     if (!id) continue
     let index = (seen.get(name) ?? 0) + 1
     while (index > 1 && originalNames.has(`${name} (${index})`)) index++
@@ -33,20 +36,30 @@ function deviceOptions(endpoints: Devices['inputs']) {
   return options
 }
 const deviceMenus = computed(() => deviceFields.map(field => {
-  const saved = draft.value?.[field.key] ?? ''
+  const saved = firstDevice.value?.key === field.key ? firstDevice.value.id : draft.value?.[field.key] ?? ''
   if (loadingDevices.value) {
     const name = '正在加载设备…'
-    return { ...field, options: [{ id: saved, name }], selected: name }
+    return { ...field, options: [{ id: saved, name }], selected: name, saved, missing: false }
   }
   const options = deviceOptions(devices.value?.[field.list] ?? [])
   let selected = options.find(item => item.id === saved)
-  if (!selected && saved) {
-    const name = saved.replace(/^\d+:/, '')
-    selected = { id: saved, name: devices.value ? `已断开 · ${name}` : name }
+  const missing = !selected
+  if (!selected) {
+    selected = { id: saved, name: devices.value ? '设备已断开或变更，请重新选择' : '无法确认当前设备' }
     options.push(selected)
   }
-  return { ...field, options, selected: selected?.name }
+  return { ...field, options, selected: selected.name, saved, missing }
 }))
+function chooseDevice(key: DeviceKey, id: string) {
+  // A call opens input and output together. When both are gone, wait for a valid pair.
+  if (deviceMenus.value.some(device => device.key !== key && device.missing)) {
+    firstDevice.value = { key, id }
+    return
+  }
+  if (firstDevice.value) props.controls.change(firstDevice.value.key, firstDevice.value.id)
+  firstDevice.value = undefined
+  props.controls.change(key, id)
+}
 const monitorProblem = computed(() => props.visible && (props.previewError || props.controls.monitorError))
 const modeKeys = Object.keys(modes) as (keyof typeof modes)[]
 const meter = computed(() => Math.max(0, Math.min(100, props.level)))
@@ -74,6 +87,7 @@ watch(() => props.visible, (visible, _, onCleanup) => {
   props.controls.monitorMicrophone(true)
   onCleanup(() => {
     current = false
+    firstDevice.value = undefined
     props.controls.monitorMicrophone(false)
     props.controls.resetSpeakerPreview()
   })
@@ -105,14 +119,16 @@ onBeforeUnmount(() => { void flush() })
         <span class="device-picker">
           <span class="device-name" aria-hidden="true">{{ device.selected }}</span>
           <ChevronsUpDown aria-hidden="true" />
-          <select :value="draft[device.key]" :title="device.selected" :aria-label="device.label" :disabled="loadingDevices"
-            @change="controls.change(device.key, ($event.target as HTMLSelectElement).value)">
+          <select :value="device.saved" :title="device.selected" :aria-label="device.label" :disabled="loadingDevices"
+            @change="chooseDevice(device.key, ($event.target as HTMLSelectElement).value)">
             <optgroup :aria-label="device.label">
-              <option v-for="item in device.options" :key="item.id" :value="item.id">{{ item.name }}</option>
+              <option v-for="item in device.options" :key="item.id" :value="item.id"
+                :disabled="device.missing && item.id === device.saved">{{ item.name }}</option>
             </optgroup>
           </select>
         </span>
       </label>
+      <p v-if="firstDevice" class="section-description" role="status">请再选择{{ firstDevice.key === 'inputDevice' ? '输出' : '输入' }}设备，两项将一起应用。</p>
     </div>
     <div class="settings-group">
       <label v-for="gain in gains" :key="gain.key" class="settings-row range-label" :for="gain.id">

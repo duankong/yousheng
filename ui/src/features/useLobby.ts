@@ -1,34 +1,60 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import type { LobbyEvent, Preferences, RecentRoom, Session, Snapshot, SnapshotUpdate, VoiceStatus } from '../model'
+import type { LobbyEvent, Preferences, RecentRoom, RoomUpdate, Session, Snapshot, SnapshotUpdate, VoiceStatus } from '../model'
 
 interface RoomSession {
   session: Session
   snapshot: Snapshot
+  updates: RoomUpdate[]
 }
 
 interface RoomOpening {
   id: string
   snapshot?: Snapshot
+  updates: RoomUpdate[]
   offline?: string
   error?: string
   cancellation?: Promise<boolean>
 }
 
-function applySnapshot(update: SnapshotUpdate, previous?: Snapshot): Snapshot | undefined {
+const syncFailure = '房间同步失败，请重新加入房间'
+
+function drain(updates: RoomUpdate[], previous?: Snapshot) {
+  if (updates.length > 1) updates.sort((a, b) => a.sequence - b.sequence)
+  let next = previous
+  for (const update of updates) {
+    if (update.type === 'checkpoint' || update.sequence <= (next?.sequence ?? 1)) continue
+    if (isComplete(update)) next = update
+    else if (next) next = applyDelta(update, next) ?? next
+  }
+  // A late baseline may unlock the entire queue. Bound only the unresolved tail.
+  while (updates.length && next && updates[0].sequence <= next.sequence) updates.shift()
+  if (updates.length > 64) updates.splice(0, updates.length - 64)
+  return next
+}
+
+function isComplete(update: SnapshotUpdate): update is Snapshot {
+  return update.messagesAfter === undefined && !!update.members?.every(member => member.avatar !== undefined)
+}
+
+function applyDelta(update: SnapshotUpdate, previous: Snapshot): Snapshot | undefined {
+  if (update.sequence !== previous.sequence + 1) return
   const { messagesAfter, retainedMessageCount, ...snapshot } = update
   let messages = snapshot.messages
   if (messagesAfter !== undefined) {
-    if (!previous || previous.messages.at(-1)?.id !== messagesAfter) return
+    if (previous.messages.at(-1)?.id !== messagesAfter) return
     messages = messages.length
       ? previous.messages.concat(messages).slice(-retainedMessageCount)
       : previous.messages
   }
-  const avatars = new Map(previous?.members.map(member => [member.id, member.avatar]))
-  const members = snapshot.members.map(member => member.avatar === undefined
-    ? { ...member, avatar: avatars.get(member.id) }
-    : member)
+  let members = previous.members
+  if (snapshot.members) {
+    const avatars = new Map(previous.members.map(member => [member.id, member.avatar]))
+    members = snapshot.members.map(member => member.avatar === undefined
+      ? { ...member, avatar: avatars.get(member.id) }
+      : member)
+  } else if (snapshot.membersVersion !== previous.membersVersion) return
   return { ...snapshot, members, messages }
 }
 
@@ -46,7 +72,8 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
   const offline = ref('')
   const error = ref('')
   const lastSpeakers = ref<string[]>([])
-  const speakers = computed(() => snapshot.value?.voiceUnavailable || snapshot.value?.voicePending ? [] : lastSpeakers.value)
+  const silent: string[] = []
+  const speakers = computed(() => snapshot.value?.voiceUnavailable || snapshot.value?.voicePending ? silent : lastSpeakers.value)
   const level = ref(0)
   const localVoice = ref<VoiceStatus>({ state: 'disconnected' })
   const voice = computed<VoiceStatus>(() => {
@@ -79,6 +106,7 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
   let pending: RoomOpening | undefined
   let joining: Promise<boolean> | undefined
   let leaving: string | undefined
+  let resync: { through: number; timer: ReturnType<typeof setTimeout> } | undefined
 
   async function refreshHistory() {
     const version = ++historyVersion
@@ -95,6 +123,7 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
   }
 
   function clearSession() {
+    stopResync()
     voiceRetry.value = undefined
     confirmHostSession.value = undefined
     current.value = undefined
@@ -118,18 +147,50 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
     }
   }
 
+  function stopResync() {
+    if (resync) clearTimeout(resync.timer)
+    resync = undefined
+    if (error.value === syncFailure) error.value = ''
+  }
+
+  function requestResync(sessionId: string, through: number) {
+    if (resync || disposed) return
+    const failed = () => {
+      if (resync !== request || session.value?.id !== sessionId) return
+      // Keep this gap registered until a full frame or late deltas cover it.
+      clearTimeout(request.timer)
+      error.value = syncFailure
+    }
+    // A command acknowledgement alone does not guarantee receipt of the new snapshot.
+    const request = { through, timer: setTimeout(failed, 10_000) }
+    resync = request
+    void invoke('lobby_action', { sessionId, action: { type: 'resync' } }).catch(failed)
+  }
+
+  function publish(room: RoomSession) {
+    const { updates } = room
+    const next = drain(updates, room.snapshot) ?? room.snapshot
+    if (room !== current.value || next !== room.snapshot) current.value = { ...room, snapshot: next }
+    if (resync && next.sequence >= resync.through) stopResync()
+    if (updates.length) requestResync(room.session.id, updates[0].sequence)
+  }
+
   function eventReceived(event: LobbyEvent) {
     if (pending?.id === event.sessionId) {
-      if (event.type === 'snapshot') pending.snapshot = applySnapshot(event, pending.snapshot) ?? pending.snapshot
-      else if (event.type === 'offline') pending.offline = event.message || '房间连接已断开'
+      if (event.type === 'snapshot' || event.type === 'checkpoint') {
+        pending.updates.push(event)
+        pending.snapshot = drain(pending.updates, pending.snapshot)
+      } else if (event.type === 'offline') pending.offline = event.message || '房间连接已断开'
       else pending.error = event.message
       return
     }
     const room = current.value
     if (!room || room.session.id !== event.sessionId) return
-    if (event.type === 'snapshot') {
-      const next = applySnapshot(event, room.snapshot)
-      if (next) current.value = { session: room.session, snapshot: next }
+    if (event.type === 'snapshot' || event.type === 'checkpoint') {
+      if (event.sequence <= room.snapshot.sequence) return
+      if (event.type === 'checkpoint' && event.sequence <= (room.updates.at(-1)?.sequence ?? 0)) return
+      room.updates.push(event)
+      publish(room)
     } else if (event.type === 'offline') {
       if (leaving !== room.session.id) preserveChat?.(room.snapshot)
       disconnected(event.message, room.session.isHost)
@@ -169,19 +230,26 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
       if (link) openInvite(link)
     } catch (reason) { error.value = String(reason) }
   })
-  onBeforeUnmount(() => { disposed = true; removers.forEach(off => off()) })
+  onBeforeUnmount(() => { disposed = true; stopResync(); removers.forEach(off => off()) })
 
   async function openSession(invite?: string, keepNotice = false, confirmedHostSessionId?: string) {
     if (!preferences.value?.nickname.trim()) throw new Error('请先设置昵称')
     confirmHostSession.value = undefined
-    const attempt: RoomOpening = { id: crypto.randomUUID() }
+    const attempt: RoomOpening = { id: crypto.randomUUID(), updates: [] }
     pending = attempt
     if (invite) joinStatus.value = 'waiting'
     try {
       const args = { sessionId: attempt.id }
-      const result = await invoke<Session & { snapshot: Snapshot; historyError?: string }>(
+      const result = await invoke<Session & { snapshot: Snapshot; history?: RecentRoom[]; historyError?: string }>(
         invite ? 'join_lobby' : 'host_lobby', invite ? { ...args, invite, confirmedHostSessionId } : args,
       )
+      // History is already committed, even if the new socket has since closed.
+      if (result.history) {
+        ++historyVersion
+        history.value = result.history
+        historyError.value = ''
+        historyLoading.value = false
+      }
       if (attempt.cancellation && await attempt.cancellation) return false
       if (attempt.offline) {
         disconnected(attempt.offline, result.isHost)
@@ -189,13 +257,15 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
       }
       const { id, isHost, invite: acceptedInvite } = result
       voiceRetry.value = undefined
-      current.value = { session: { id, isHost, invite: acceptedInvite }, snapshot: attempt.snapshot ?? result.snapshot }
+      stopResync()
+      publish({
+        session: { id, isHost, invite: acceptedInvite, sourceInvite: invite },
+        snapshot: attempt.snapshot ?? result.snapshot,
+        updates: attempt.updates,
+      })
       if (!keepNotice) offline.value = ''
       if (attempt.error) error.value = attempt.error
-      if (!isHost) {
-        void refreshHistory()
-        if (result.historyError) error.value = result.historyError
-      }
+      if (result.historyError) error.value = result.historyError
       return true
     } catch (reason) {
       if (attempt.cancellation && await attempt.cancellation) return false

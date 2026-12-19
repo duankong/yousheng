@@ -11,12 +11,13 @@ use futures_util::{
 use iroh::{
     address_lookup::{self, AddressLookup},
     endpoint::{
-        default_relay_mode, presets, BindError, Builder, Connection, PathEvent, SendDatagramError,
+        default_relay_mode, presets, BindError, Builder, Connection, PathEvent, PathId,
+        SendDatagramError,
     },
     Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr, Watcher,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     io::ErrorKind,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -36,6 +37,7 @@ use tokio::{
 
 const ALPN: &[u8] = b"duipin/1";
 const PREFIX: &str = "duipin://join/";
+const MAX_INVITE_ADDRESS: usize = 16_000;
 const MAX_PACKET: usize = 65509;
 const MAX_FLOWS: usize = 64;
 const FLOW_IDLE: Duration = Duration::from_secs(90);
@@ -57,6 +59,8 @@ pub(crate) enum TransportEvent {
         link_id: u64,
         role: Role,
         phase: TransportSamplePhase,
+        #[serde(skip)]
+        path_id: Option<PathId>,
         path: &'static str,
         rtt_ms: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,10 +181,14 @@ fn transport_label(address: &TransportAddr) -> &'static str {
 }
 
 fn selected_path(conn: &Connection) -> Option<(&'static str, Duration)> {
+    selected_path_details(conn).map(|(_, path, rtt)| (path, rtt))
+}
+
+fn selected_path_details(conn: &Connection) -> Option<(PathId, &'static str, Duration)> {
     conn.paths()
         .iter()
         .find(|path| path.is_selected())
-        .map(|path| (transport_label(path.remote_addr()), path.rtt()))
+        .map(|path| (path.id(), transport_label(path.remote_addr()), path.rtt()))
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -205,6 +213,7 @@ const MAX_SAMPLE_AGE: Duration = TRANSPORT_SAMPLE_INTERVAL.saturating_mul(2);
 
 struct HostLinkSample {
     at: Instant,
+    path_id: Option<PathId>,
     path: &'static str,
     rtt_ms: Option<f64>,
     baseline_ms: Option<f64>,
@@ -218,6 +227,7 @@ impl HostLinkSample {
     fn new(
         previous: Option<&Self>,
         at: Instant,
+        path_id: Option<PathId>,
         path: &'static str,
         rtt_ms: Option<f64>,
         sent_bytes: u64,
@@ -225,6 +235,7 @@ impl HostLinkSample {
     ) -> Self {
         let mut sample = Self {
             at,
+            path_id,
             path,
             rtt_ms,
             baseline_ms: rtt_ms,
@@ -235,7 +246,9 @@ impl HostLinkSample {
         };
         let Some(prev) = previous else { return sample };
         let elapsed = at.saturating_duration_since(prev.at);
-        if path != prev.path
+        if path_id.is_none()
+            || path_id != prev.path_id
+            || path != prev.path
             || elapsed.is_zero()
             || elapsed > MAX_SAMPLE_AGE
             || sent_bytes < prev.sent_bytes
@@ -254,13 +267,15 @@ impl HostLinkSample {
     }
 }
 
-fn host_link_summary(links: &HashMap<u64, HostLinkSample>, now: Instant) -> HostLinkSummary {
+fn host_link_summary(
+    links: &HashMap<u64, HostLinkSample>,
+    now: Instant,
+) -> (HostLinkSummary, Option<Instant>) {
     let mut summary = HostLinkSummary::default();
+    let mut oldest = None;
     for sample in links.values() {
         let age = now.saturating_duration_since(sample.at);
-        summary.oldest_sample_age_ms = summary
-            .oldest_sample_age_ms
-            .max(Some(age.as_millis() as u64));
+        oldest = Some(oldest.unwrap_or(sample.at).min(sample.at));
         if age > MAX_SAMPLE_AGE {
             summary.stale_links += 1;
             summary.unknown += 1;
@@ -301,11 +316,169 @@ fn host_link_summary(links: &HashMap<u64, HostLinkSample>, now: Instant) -> Host
             *rate = Some(rate.unwrap_or_default() + kbps);
         }
     }
+    summary.oldest_sample_age_ms =
+        oldest.map(|at| now.saturating_duration_since(at).as_millis() as u64);
     summary.relay_pressure = summary.slow_relay_links >= 2;
-    summary
+    (summary, oldest)
 }
 
-type HostLinks = Arc<Mutex<HashMap<u64, HostLinkSample>>>;
+#[derive(Default)]
+struct HostSnapshot {
+    links: HashMap<u64, HostLinkSample>,
+    summary: HostLinkSummary,
+    oldest: Option<Instant>,
+}
+
+impl HostSnapshot {
+    fn update(
+        &mut self,
+        changes: &[(u64, Option<PathId>)],
+        events: &[TransportEvent],
+        now: Instant,
+    ) -> HostLinkSummary {
+        // Notifications can lag behind a sample. Never replace a measured path
+        // with an event's path, and discard history after a gap in the stream.
+        for (id, selected) in changes {
+            if let Some(link) = self.links.get_mut(id) {
+                if selected.is_none() || *selected != link.path_id {
+                    link.path_id = None;
+                    link.path = "unknown";
+                }
+            }
+        }
+        for event in events {
+            match *event {
+                TransportEvent::SelectedPathChanged { .. } => continue,
+                TransportEvent::Sample {
+                    link_id,
+                    phase: TransportSamplePhase::Final,
+                    ..
+                } => {
+                    self.links.remove(&link_id);
+                }
+                TransportEvent::Sample {
+                    link_id,
+                    path_id,
+                    path,
+                    rtt_ms,
+                    quic_udp_payload_bytes_sent,
+                    quic_datagram_send_buffer_queued_payload_bytes,
+                    ..
+                } => {
+                    let sample = HostLinkSample::new(
+                        self.links.get(&link_id),
+                        now,
+                        path_id,
+                        path,
+                        rtt_ms,
+                        quic_udp_payload_bytes_sent,
+                        quic_datagram_send_buffer_queued_payload_bytes,
+                    );
+                    self.links.insert(link_id, sample);
+                }
+            }
+        }
+        (self.summary, self.oldest) = host_link_summary(&self.links, now);
+        self.summary.clone()
+    }
+
+    fn summary(&self, now: Instant) -> HostLinkSummary {
+        let mut summary = self.summary.clone();
+        if let Some(oldest) = self.oldest {
+            let age = now.saturating_duration_since(oldest);
+            if age > MAX_SAMPLE_AGE {
+                return host_link_summary(&self.links, now).0;
+            }
+            summary.oldest_sample_age_ms = Some(age.as_millis() as u64);
+        }
+        summary
+    }
+}
+
+type SampleTransport = Box<dyn Fn(TransportSamplePhase) -> TransportEvent + Send>;
+enum HostUpdate {
+    Open(u64, SampleTransport),
+    Selected(u64, PathId, &'static str, Option<f64>),
+    Lagged(u64),
+    Closed(u64),
+}
+type HostLinks = mpsc::Sender<HostUpdate>;
+
+// One clock per host. Read Noq and write diagnostics outside the details lock.
+async fn sample_host(
+    mut updates: mpsc::Receiver<HostUpdate>,
+    snapshot: Arc<Mutex<HostSnapshot>>,
+    diagnostics: Diagnostics,
+    sample_interval: Duration,
+) {
+    let mut sources = HashMap::<u64, SampleTransport>::new();
+    let mut pending = Vec::new();
+    let mut changes = Vec::new();
+    let mut events = Vec::new();
+    let batch_size = updates.max_capacity();
+    let mut interval = tokio::time::interval_at(Instant::now() + sample_interval, sample_interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        // Drain the bounded control queue before a due tick, and still sample
+        // once per interval when path events keep arriving.
+        let periodic = tokio::select! {
+            biased;
+            count = updates.recv_many(&mut pending, batch_size) => {
+                if count == 0 { return; }
+                !sources.is_empty() && interval.tick().now_or_never().is_some()
+            }
+            _ = interval.tick(), if !sources.is_empty() => true,
+        };
+        let mut opened = HashSet::new();
+        for update in pending.drain(..) {
+            match update {
+                HostUpdate::Open(id, sample) => {
+                    if sources.is_empty() {
+                        interval.reset();
+                    }
+                    events.push(sample(TransportSamplePhase::Initial));
+                    if periodic {
+                        opened.insert(id);
+                    }
+                    sources.insert(id, sample);
+                }
+                HostUpdate::Selected(link_id, id, path, rtt_ms) => {
+                    changes.push((link_id, Some(id)));
+                    events.push(TransportEvent::SelectedPathChanged {
+                        link_id,
+                        role: Role::Host,
+                        path,
+                        rtt_ms,
+                    });
+                }
+                HostUpdate::Lagged(id) => changes.push((id, None)),
+                HostUpdate::Closed(id) => {
+                    if let Some(sample) = sources.remove(&id) {
+                        events.push(sample(TransportSamplePhase::Final));
+                    }
+                }
+            }
+        }
+        if periodic {
+            for (id, sample) in &sources {
+                if !opened.contains(id) {
+                    events.push(sample(TransportSamplePhase::Periodic));
+                }
+            }
+        }
+        let summary = snapshot
+            .lock()
+            .unwrap()
+            .update(&changes, &events, Instant::now());
+        changes.clear();
+        for mut event in events.drain(..) {
+            if let TransportEvent::Sample { host_links, .. } = &mut event {
+                *host_links = Some(Box::new(summary.clone()));
+            }
+            diagnostics.record(Event::Transport(event));
+        }
+    }
+}
 
 fn observe_transport(
     conn: &Connection,
@@ -322,41 +495,25 @@ fn observe_transport(
     let mut paths = conn.path_events();
     let conn = conn.clone();
     tokio::spawn(async move {
-        let sample = |phase| {
-            let (path, rtt_ms) = selected_path(&conn)
-                .map(|(path, rtt)| (path, Some(rtt.as_secs_f64() * 1000.0)))
-                .unwrap_or(("unknown", None));
-            let quic = conn.stats();
-            let free_datagram_space = conn.datagram_send_buffer_space();
+        let source = conn.clone();
+        let sample = move |phase| {
+            let (path_id, path, rtt_ms) = selected_path_details(&source)
+                .map(|(id, path, rtt)| (Some(id), path, Some(rtt.as_secs_f64() * 1000.0)))
+                .unwrap_or((None, "unknown", None));
+            let quic = source.stats();
+            let free_datagram_space = source.datagram_send_buffer_space();
             let queued_datagram_bytes = empty_datagram_space.saturating_sub(free_datagram_space);
-            let host_links = host_links.as_ref().map(|links| {
-                let mut links = links.lock().unwrap();
-                let now = Instant::now();
-                if matches!(phase, TransportSamplePhase::Final) {
-                    links.remove(&link_id);
-                } else {
-                    let sample = HostLinkSample::new(
-                        links.get(&link_id),
-                        now,
-                        path,
-                        rtt_ms,
-                        quic.udp_tx.bytes,
-                        queued_datagram_bytes,
-                    );
-                    links.insert(link_id, sample);
-                }
-                Box::new(host_link_summary(&links, now))
-            });
             let (datagram_packets, datagram_bytes) = media.udp_datagram.sample();
             let (stream_queue_packets, stream_queue_bytes) = media.udp_stream_queue.sample();
             let (receive_packets, receive_bytes) = media.udp_receive.sample();
-            diagnostics.record(Event::Transport(TransportEvent::Sample {
+            TransportEvent::Sample {
                 link_id,
                 role,
                 phase,
+                path_id,
                 path,
                 rtt_ms,
-                host_links,
+                host_links: None,
                 quic_packets_sent: quic.sent_packets,
                 quic_packets_lost: quic.lost_packets,
                 quic_udp_payload_bytes_sent: quic.udp_tx.bytes,
@@ -393,8 +550,42 @@ fn observe_transport(
                 media_stream_write_timeouts: media.write_timeouts.load(Ordering::Relaxed),
                 media_stream_send_errors: media.send_errors.load(Ordering::Relaxed),
                 media_streams_finished: media.finished.load(Ordering::Relaxed),
-            }));
+            }
         };
+        if let Some(links) = host_links {
+            if links
+                .send(HostUpdate::Open(link_id, Box::new(sample)))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let closed = conn.closed();
+            tokio::pin!(closed);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut closed => break,
+                    Some(event) = paths.next() => {
+                        let update = match event {
+                            PathEvent::Selected { id, remote_addr, .. } => {
+                                let path = transport_label(&remote_addr);
+                                let rtt = conn.rtt(id).map(|rtt| rtt.as_secs_f64() * 1000.0);
+                                HostUpdate::Selected(link_id, id, path, rtt)
+                            }
+                            PathEvent::Lagged { .. } => HostUpdate::Lagged(link_id),
+                            _ => continue,
+                        };
+                        if links.send(update).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = links.send(HostUpdate::Closed(link_id)).await;
+            return;
+        }
+        let sample = |phase| diagnostics.record(Event::Transport(sample(phase)));
         sample(TransportSamplePhase::Initial);
         let mut interval =
             tokio::time::interval_at(Instant::now() + sample_interval, sample_interval);
@@ -407,13 +598,6 @@ fn observe_transport(
                 _ = &mut closed => break,
                 Some(event) = paths.next() => {
                     if let PathEvent::Selected { id, remote_addr, .. } = event {
-                        // Even a relay-to-relay change invalidates the baseline
-                        // and the byte delta spanning the old and new routes.
-                        if let Some(links) = &host_links {
-                            if let Some(link) = links.lock().unwrap().get_mut(&link_id) {
-                                link.path = "unknown";
-                            }
-                        }
                         diagnostics.record(Event::Transport(TransportEvent::SelectedPathChanged {
                             link_id,
                             role,
@@ -698,18 +882,53 @@ impl Ticket {
             .strip_prefix(PREFIX)
             .and_then(|s| s.split_once('#'))
             .ok_or("请粘贴完整的友声邀请链接")?;
-        if parts.0.len() > 16000
+        if parts.0.len() > MAX_INVITE_ADDRESS
             || parts.1.len() != 64
             || !parts.1.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err("邀请格式无效".into());
         }
-        let address =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts.0).map_err(err)?).map_err(err)?;
         Ok(Self {
-            address,
+            address: Self::decode_address(parts.0.as_bytes())?,
             key: parts.1.into(),
         })
+    }
+
+    fn decode_address(encoded: &[u8]) -> Result<EndpointAddr> {
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).map_err(err)?).map_err(err)
+    }
+
+    fn encode_address(address: &EndpointAddr) -> Result<String> {
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(address).map_err(err)?);
+        if encoded.len() > MAX_INVITE_ADDRESS {
+            return Err("房间邀请地址过长".into());
+        }
+        Ok(encoded)
+    }
+
+    // Only the authenticated host can advertise a new shareable address. Keep
+    // the original HTTPS wrapper and key, never a guest's observed LAN route.
+    fn refreshed_invite(&self, original: String, address: &[u8]) -> String {
+        let Ok(mut current) = Self::decode_address(address) else {
+            return original;
+        };
+        if current.id != self.address.id || current.is_empty() || current == self.address {
+            return original;
+        }
+        let Some((base, _)) = original.rsplit_once(PREFIX) else {
+            return original;
+        };
+        // LAN can be ready before the relay. Keep the previous relay as a
+        // dial candidate only until the host supplies its new one.
+        if current.relay_urls().next().is_none() {
+            current
+                .addrs
+                .extend(self.address.relay_urls().cloned().map(TransportAddr::Relay));
+        }
+        let Ok(encoded) = Self::encode_address(&current) else {
+            return original;
+        };
+        format!("{base}{PREFIX}{encoded}#{}", self.key)
     }
 
     fn preferred_lan(&self) -> Option<EndpointAddr> {
@@ -758,7 +977,7 @@ impl Drop for RoomEndpoint {
 pub struct HostEndpoint {
     ep: RoomEndpoint,
     accept: JoinHandle<()>,
-    links: HostLinks,
+    links: Arc<Mutex<HostSnapshot>>,
 }
 impl HostEndpoint {
     pub async fn start(
@@ -801,11 +1020,18 @@ impl HostEndpoint {
             .ok()
             .flatten();
         let endpoint = ep.clone();
-        let links = HostLinks::default();
-        let accepted_links = links.clone();
+        let links = Arc::new(Mutex::new(HostSnapshot::default()));
+        let (accepted_links, updates) = mpsc::channel(64);
+        tokio::spawn(sample_host(
+            updates,
+            links.clone(),
+            diagnostics.clone(),
+            sample_interval,
+        ));
         let accept = tokio::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
                 let key = key.clone();
+                let address = endpoint.watch_addr();
                 let diagnostics = diagnostics.clone();
                 let links = accepted_links.clone();
                 #[cfg(test)]
@@ -816,7 +1042,7 @@ impl HostEndpoint {
                     };
                     let run = run_host(
                         &conn,
-                        &key,
+                        (key, address),
                         gateway,
                         media,
                         diagnostics,
@@ -838,7 +1064,7 @@ impl HostEndpoint {
         })
     }
     pub(crate) fn connection_summary(&self) -> HostLinkSummary {
-        host_link_summary(&self.links.lock().unwrap(), Instant::now())
+        self.links.lock().unwrap().summary(Instant::now())
     }
     #[cfg(test)]
     pub fn id(&self) -> String {
@@ -884,10 +1110,7 @@ impl HostEndpoint {
         }
     }
     fn encode_invite(address: EndpointAddr, key: &str) -> Result<String> {
-        let direct = format!(
-            "{PREFIX}{}#{key}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&address).map_err(err)?)
-        );
+        let direct = format!("{PREFIX}{}#{key}", Ticket::encode_address(&address)?);
         if let Some(base) = option_env!("DUIPIN_INVITE_BASE").filter(|v| !v.is_empty()) {
             let mut url = url::Url::parse(base).map_err(err)?;
             if url.scheme() != "https" {
@@ -913,7 +1136,7 @@ impl Drop for HostEndpoint {
 
 async fn run_host(
     conn: &Connection,
-    key: &str,
+    (key, mut address): (String, impl Watcher<Value = EndpointAddr>),
     gateway: u16,
     media: SocketAddrV4,
     diagnostics: Diagnostics,
@@ -922,14 +1145,19 @@ async fn run_host(
 ) -> Result<()> {
     #[cfg(test)]
     let peer = conn.remote_id();
-    timeout(Duration::from_secs(8), async {
+    timeout(Duration::from_secs(8), async move {
         let (mut tx, mut rx) = conn.accept_bi().await.map_err(err)?;
         let mut supplied = [0u8; 64];
         rx.read_exact(&mut supplied).await.map_err(err)?;
         if !bool::from(supplied.as_slice().ct_eq(key.as_bytes())) {
             return Err("邀请无效".into());
         }
-        tx.write_all(b"OK").await.map_err(err)?;
+        // Piggyback on authentication without waiting for relay discovery.
+        let mut reply = String::from("OK");
+        if let Ok(encoded) = Ticket::encode_address(&address.get()) {
+            reply.push_str(&encoded);
+        }
+        tx.write_all(reply.as_bytes()).await.map_err(err)?;
         tx.finish().map_err(err)
     })
     .await
@@ -1032,19 +1260,27 @@ impl OutgoingPackets {
     fn send(&self, id: u16, payload: &[u8]) -> Result<()> {
         let id = id.to_be_bytes();
         let frame = || Bytes::from([id.as_slice(), payload].concat());
-        let fallback_reason = match self.conn.max_datagram_size() {
-            Some(size) if id.len() + payload.len() <= size => {
-                match self.conn.send_datagram(frame()) {
-                    Ok(()) => {
-                        self.counters.udp_datagram.record(payload.len());
-                        return Ok(());
-                    }
-                    Err(SendDatagramError::ConnectionLost(error)) => return Err(err(error)),
-                    Err(_) => &self.counters.datagram_rejected,
+        // Noq checks the current limit under its send lock. Only preflight
+        // larger packets to avoid building a frame when the stream queue is full.
+        const SMALL_PAYLOAD: usize = 256;
+        let preflight = || match self.conn.max_datagram_size() {
+            Some(size) if id.len() + payload.len() <= size => None,
+            Some(_) => Some(&self.counters.oversized),
+            None => Some(&self.counters.datagram_unavailable),
+        };
+        let small = payload.len() <= SMALL_PAYLOAD;
+        let skip_datagram = if small { None } else { preflight() };
+        let fallback_reason = match skip_datagram {
+            Some(reason) => reason,
+            None => match self.conn.send_datagram(frame()) {
+                Ok(()) => {
+                    self.counters.udp_datagram.record(payload.len());
+                    return Ok(());
                 }
-            }
-            Some(_) => &self.counters.oversized,
-            None => &self.counters.datagram_unavailable,
+                Err(SendDatagramError::ConnectionLost(error)) => return Err(err(error)),
+                Err(_) if small => preflight().unwrap_or(&self.counters.datagram_rejected),
+                Err(_) => &self.counters.datagram_rejected,
+            },
         };
         fallback_reason.fetch_add(1, Ordering::Relaxed);
         if let Ok(slot) = self.large.try_reserve() {
@@ -1195,12 +1431,17 @@ impl AddressLookup for RelayFallback {
 pub struct GuestEndpoint {
     ep: RoomEndpoint,
     conn: Connection,
+    confirmed_address: Vec<u8>,
     media_counters: Arc<MediaCounters>,
     tasks: Vec<JoinHandle<()>>,
     pub gateway: u16,
     pub media: SocketAddrV4,
 }
 impl GuestEndpoint {
+    pub(crate) fn confirmed_invite(&mut self, ticket: &Ticket, original: String) -> String {
+        ticket.refreshed_invite(original, &std::mem::take(&mut self.confirmed_address))
+    }
+
     async fn bind(address: &EndpointAddr) -> Result<RoomEndpoint> {
         let mut extra = relay_candidates(address);
         extra.addrs.retain(|addr| !address.addrs.contains(addr));
@@ -1274,7 +1515,7 @@ impl GuestEndpoint {
                     .map_err(|_| "房间暂时离线，或此网络无法连接中转".to_string())?
             })
             .await?;
-        diagnostics
+        let confirmed_address = diagnostics
             .measure(RoomPhase::AuthenticateInvite, async {
                 let (mut tx, mut rx) = conn
                     .open_bi()
@@ -1282,15 +1523,16 @@ impl GuestEndpoint {
                     .map_err(|e| format!("无法打开房间认证连接：{e}"))?;
                 tx.write_all(ticket.key.as_bytes()).await.map_err(err)?;
                 tx.finish().map_err(err)?;
-                let mut ack = [0; 2];
-                timeout(Duration::from_secs(6), rx.read_exact(&mut ack))
-                    .await
-                    .map_err(|_| "房间邀请认证响应超时".to_string())?
-                    .map_err(|e| format!("房间未接受邀请：{e}"))?;
-                if &ack != b"OK" {
-                    return Err("邀请被拒绝".to_owned());
-                }
-                Ok(())
+                let ack = timeout(
+                    Duration::from_secs(6),
+                    rx.read_to_end(2 + MAX_INVITE_ADDRESS),
+                )
+                .await
+                .map_err(|_| "房间邀请认证响应超时".to_string())?
+                .map_err(|e| format!("房间未接受邀请：{e}"))?;
+                ack.strip_prefix(b"OK")
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(|| "邀请被拒绝".to_owned())
             })
             .await?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -1402,6 +1644,7 @@ impl GuestEndpoint {
         Ok(Self {
             ep,
             conn,
+            confirmed_address,
             media_counters,
             tasks: vec![streams, media_task],
             gateway,
@@ -1454,7 +1697,7 @@ mod tests {
     #[test]
     fn host_links_detect_sustained_relay_slowdown_even_with_empty_queues() {
         let start = Instant::now();
-        let mut links = HashMap::new();
+        let mut snapshot = HostSnapshot::default();
         for (seconds, relay_rtt, expected_slow) in [
             (0, [40.0_f64, 55.], 0),
             (2, [600., 50.], 0),
@@ -1470,16 +1713,17 @@ mod tests {
                 (4, "relay", 850.), // Stable high baseline, not a new slowdown.
             ] {
                 let sample = HostLinkSample::new(
-                    links.get(&id),
+                    snapshot.links.get(&id),
                     now,
+                    Some(PathId::ZERO),
                     path,
                     Some(rtt),
                     seconds * id * 1000,
                     0,
                 );
-                links.insert(id, sample);
+                snapshot.links.insert(id, sample);
             }
-            let summary = host_link_summary(&links, now);
+            let summary = snapshot.update(&[], &[], now);
             assert_eq!(summary.queued_datagram_bytes, 0);
             assert_eq!(summary.slow_relay_links, expected_slow);
             assert_eq!(summary.relay_pressure, expected_slow >= 2);
@@ -1494,7 +1738,10 @@ mod tests {
                 assert_eq!(summary.relay_max_rtt_ms, Some(relay_rtt[0].max(850.)));
             }
             if seconds == 6 {
-                let stale = host_link_summary(&links, now + Duration::from_secs(5));
+                let fresh = snapshot.summary(now + MAX_SAMPLE_AGE);
+                assert_eq!(fresh.oldest_sample_age_ms, Some(4000));
+                assert!(fresh.relay_pressure);
+                let stale = snapshot.summary(now + Duration::from_secs(5));
                 assert_eq!(stale.oldest_sample_age_ms, Some(5000));
                 assert_eq!(stale.stale_links, 4);
                 assert_eq!(stale.slow_relay_links, 0);
@@ -1503,14 +1750,63 @@ mod tests {
                 assert_eq!(stale.relay_send_kbps, None);
             }
         }
+        let switched = snapshot.update(
+            &[(2, Some(PathId::from(1u32)))],
+            &[],
+            start + Duration::from_secs(9),
+        );
+        assert_eq!((switched.relay, switched.unknown), (2, 1));
+        assert_eq!(switched.slow_relay_links, 0);
+    }
+
+    #[test]
+    fn host_links_use_sampled_relay_id_and_forget_history_after_lag() {
+        let start = Instant::now();
+        let mut snapshot = HostSnapshot::default();
+        let relay_a = PathId::ZERO;
+        let relay_b = PathId::from(1u32);
+        let sample = |snapshot: &mut HostSnapshot, seconds, path_id, rtt| {
+            let now = start + Duration::from_secs(seconds);
+            let next = HostLinkSample::new(
+                snapshot.links.get(&1),
+                now,
+                Some(path_id),
+                "relay",
+                Some(rtt),
+                seconds * 1000,
+                0,
+            );
+            snapshot.links.insert(1, next);
+            snapshot.update(&[], &[], now)
+        };
+        sample(&mut snapshot, 0, relay_a, 30.);
+        sample(&mut snapshot, 2, relay_a, 700.);
+        // The measurement can see B before its Selected notification arrives.
+        let switched = sample(&mut snapshot, 4, relay_b, 850.);
+        assert_eq!(switched.relay_send_kbps, None);
+        assert_eq!(switched.slow_relay_links, 0);
+        let delayed = snapshot.update(&[(1, Some(relay_b))], &[], start + Duration::from_secs(5));
+        assert_eq!(delayed.relay, 1);
+        let stable = sample(&mut snapshot, 6, relay_b, 850.);
+        assert_eq!(stable.relay_send_kbps, Some(8.));
+        assert_eq!(stable.slow_relay_links, 0);
+
+        // A missed B -> A -> B switch has the same final ID.
+        let lagged = snapshot.update(&[(1, None)], &[], start + Duration::from_secs(7));
+        assert_eq!(lagged.unknown, 1);
+        let reset = sample(&mut snapshot, 8, relay_b, 1200.);
+        assert_eq!(reset.relay_send_kbps, None);
+        let stable = sample(&mut snapshot, 10, relay_b, 1200.);
+        assert_eq!(stable.slow_relay_links, 0);
     }
 
     #[test]
     fn host_links_reset_trends_on_switch_gap_or_counter_reset() {
         let start = Instant::now();
+        let id = Some(PathId::ZERO);
         let mut links = HashMap::from([(
             1,
-            HostLinkSample::new(None, start, "relay", Some(50.), 100, 0),
+            HostLinkSample::new(None, start, id, "relay", Some(50.), 100, 0),
         )]);
         for (ms, path, bytes) in [
             (50, "relay", 200),
@@ -1521,9 +1817,9 @@ mod tests {
             (11000, "relay", 100),
         ] {
             let now = start + Duration::from_millis(ms);
-            let sample = HostLinkSample::new(links.get(&1), now, path, Some(750.), bytes, 123);
+            let sample = HostLinkSample::new(links.get(&1), now, id, path, Some(750.), bytes, 123);
             links.insert(1, sample);
-            let summary = host_link_summary(&links, now);
+            let (summary, _) = host_link_summary(&links, now);
             assert_eq!(summary.slow_relay_links, 0);
             assert_eq!(summary.queued_datagram_bytes, 123);
             if ms >= 2000 {
@@ -1624,6 +1920,59 @@ mod tests {
     }
 
     #[test]
+    fn rejoin_rejects_unusable_or_foreign_address_updates() {
+        let id = SecretKey::from_bytes(&crate::preferences::random_key()).public();
+        let other = SecretKey::from_bytes(&crate::preferences::random_key()).public();
+        let addr = (Ipv4Addr::LOCALHOST, 50_000).into();
+        let ticket = Ticket {
+            address: EndpointAddr::new(id).with_ip_addr(addr),
+            key: "a".repeat(64),
+        };
+        let original = format!(
+            "{PREFIX}{}#{}",
+            Ticket::encode_address(&ticket.address).unwrap(),
+            ticket.key
+        );
+        for update in [
+            String::new(),
+            "malformed!".into(),
+            Ticket::encode_address(&EndpointAddr::new(id)).unwrap(),
+            Ticket::encode_address(&EndpointAddr::new(other).with_ip_addr(addr)).unwrap(),
+        ] {
+            assert_eq!(
+                ticket.refreshed_invite(original.clone(), update.as_bytes()),
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn rejoin_retains_saved_relay_until_the_host_advertises_its_next_relay() {
+        let id = SecretKey::from_bytes(&crate::preferences::random_key()).public();
+        let old = "https://old.example.org".parse().unwrap();
+        let new = "https://new.example.org".parse().unwrap();
+        let ticket = Ticket {
+            address: EndpointAddr::new(id)
+                .with_ip_addr((Ipv4Addr::LOCALHOST, 50000).into())
+                .with_relay_url(old),
+            key: "a".repeat(64),
+        };
+        let original = HostEndpoint::encode_invite(ticket.address.clone(), &ticket.key).unwrap();
+        let refreshed = |address: &EndpointAddr| {
+            let encoded = Ticket::encode_address(address).unwrap();
+            Ticket::parse(&ticket.refreshed_invite(original.clone(), encoded.as_bytes()))
+                .unwrap()
+                .address
+        };
+        let lan = EndpointAddr::new(id).with_ip_addr((Ipv4Addr::LOCALHOST, 20001).into());
+        let early = refreshed(&lan);
+        assert!(early.ip_addrs().eq(lan.ip_addrs()));
+        assert!(early.relay_urls().eq(ticket.address.relay_urls()));
+        let ready = lan.with_relay_url(new);
+        assert_eq!(refreshed(&ready), ready);
+    }
+
+    #[test]
     fn rejoin_only_adds_a_preferred_port_for_local_ipv4_addresses() {
         let id = SecretKey::from_bytes(&crate::preferences::random_key()).public();
         let lan = Ipv4Addr::new(192, 168, 0, 2);
@@ -1689,10 +2038,20 @@ mod tests {
                 address: EndpointAddr::new(host.ep.id()).with_ip_addr(stale.local_addr().unwrap()),
                 key: "a".repeat(64),
             };
-            let guest = timeout(Duration::from_secs(2), rejoin_guest(&ticket))
+            let mut guest = timeout(Duration::from_secs(2), rejoin_guest(&ticket))
                 .await
                 .expect("LAN rejoin waited for relay fallback");
             assert_eq!(guest.selected_transport(), Some("direct"));
+            let direct = HostEndpoint::encode_invite(ticket.address.clone(), &ticket.key).unwrap();
+            let original = format!(
+                "https://invite.example/#{}",
+                &direct[direct.find(PREFIX).unwrap()..]
+            );
+            let link = guest.confirmed_invite(&ticket, original);
+            assert!(link.starts_with("https://invite.example/#duipin://join/"));
+            let refreshed = Ticket::parse(&link).unwrap();
+            assert_eq!(refreshed.address, host.ep.addr());
+            assert_eq!(refreshed.key, ticket.key);
             guest.close().await;
             host.close().await;
         })
@@ -1814,8 +2173,12 @@ mod tests {
         host.wait_for_relay().await.unwrap();
         // The old relay is still reachable but no longer serves this identity.
         let both = [old_url, new_url].into_iter().collect();
-        let guest = TEST_RELAY.scope(both, rejoin_guest(&ticket)).await;
+        let mut guest = TEST_RELAY.scope(both, rejoin_guest(&ticket)).await;
         assert_eq!(guest.selected_transport(), Some("relay"));
+        let original = HostEndpoint::encode_invite(ticket.address.clone(), &ticket.key).unwrap();
+        let refreshed = Ticket::parse(&guest.confirmed_invite(&ticket, original)).unwrap();
+        assert_eq!(refreshed.address, host.ep.addr());
+        assert_eq!(refreshed.key, ticket.key);
         guest.close().await;
         host.close().await;
         old_server.shutdown().await.unwrap();
@@ -1974,10 +2337,11 @@ mod tests {
         let gateway = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let gateway_port = gateway.local_addr().unwrap().port();
         let (fault, inject) = TestHostReceiveFault::channel(Some(0x1234), 2);
+        let address = host.watch_addr();
         let host_task = tokio::spawn(TEST_HOST_RECEIVE_FAULT.scope(Some(fault), async move {
             run_host(
                 &host_conn,
-                &"a".repeat(64),
+                ("a".repeat(64), address),
                 gateway_port,
                 media_addr,
                 Diagnostics::default(),
@@ -1991,7 +2355,11 @@ mod tests {
             let (mut auth, mut ack) = guest_conn.open_bi().await.unwrap();
             auth.write_all(&[b'a'; 64]).await.unwrap();
             auth.finish().unwrap();
-            assert_eq!(ack.read_to_end(2).await.unwrap(), b"OK");
+            let ack = ack.read_to_end(2 + MAX_INVITE_ADDRESS).await.unwrap();
+            assert_eq!(
+                Ticket::decode_address(ack.strip_prefix(b"OK").unwrap()).unwrap(),
+                host.addr()
+            );
 
             let (mut chat_tx, mut chat_rx) = guest_conn.open_bi().await.unwrap();
             chat_tx.write_all(b"one").await.unwrap();
@@ -2126,6 +2494,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn short_and_preflighted_datagrams_classify_the_same_fallbacks() {
+        let host = local_endpoint()
+            .transport_config(
+                QuicTransportConfig::builder()
+                    .datagram_receive_buffer_size(None)
+                    .build(),
+            )
+            .bind()
+            .await
+            .unwrap();
+        let guest = local_endpoint().bind().await.unwrap();
+        let (guest_conn, host_conn) = connect_local(&host, &guest).await;
+        for (conn, unavailable, rejected) in [(&guest_conn, 2, 0), (&host_conn, 0, 2)] {
+            let counters = Arc::new(MediaCounters::default());
+            let outgoing = OutgoingPackets::new(conn, counters.clone());
+            outgoing.send(1, &[1; 256]).unwrap();
+            outgoing.send(2, &[2; 257]).unwrap();
+            assert_eq!(counters.udp_stream_queue.sample(), (2, 513));
+            assert_eq!(counters.udp_datagram.sample(), (0, 0));
+            assert_eq!(counters.oversized.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                counters.datagram_unavailable.load(Ordering::Relaxed),
+                unavailable
+            );
+            assert_eq!(counters.datagram_rejected.load(Ordering::Relaxed), rejected);
+        }
+        guest_conn.close(0u8.into(), b"done");
+    }
+
+    #[tokio::test]
     async fn media_stream_counters_distinguish_fallbacks_and_full_queue_drops() {
         let host = local_endpoint().bind().await.unwrap();
         let guest = local_endpoint().bind().await.unwrap();
@@ -2229,10 +2627,11 @@ mod tests {
         let key = "a".repeat(64);
         let diagnostics = Diagnostics::default();
         let host_diagnostics = diagnostics.clone();
+        let address = host.watch_addr();
         let host_task = tokio::spawn(async move {
             run_host(
                 &host_conn,
-                &key,
+                (key, address),
                 0,
                 media_addr,
                 host_diagnostics,
@@ -2244,12 +2643,16 @@ mod tests {
         let (mut auth, mut ack) = guest_conn.open_bi().await.unwrap();
         auth.write_all(&[b'a'; 64]).await.unwrap();
         auth.finish().unwrap();
+        let ack = timeout(
+            Duration::from_secs(5),
+            ack.read_to_end(2 + MAX_INVITE_ADDRESS),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
-            timeout(Duration::from_secs(5), ack.read_to_end(2))
-                .await
-                .unwrap()
-                .unwrap(),
-            b"OK"
+            Ticket::decode_address(ack.strip_prefix(b"OK").unwrap()).unwrap(),
+            host.addr()
         );
 
         guest_conn

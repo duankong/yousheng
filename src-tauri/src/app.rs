@@ -46,6 +46,8 @@ impl Session {
 
 struct Desktop {
     profile: AsyncMutex<Profile>,
+    audio_write: AsyncMutex<()>,
+    active_shortcut: Mutex<Option<Shortcut>>,
     voice: Arc<VoiceEngine>,
     diagnostics: Diagnostics,
     rooms: RoomState,
@@ -90,6 +92,8 @@ struct ConnectionInfo {
     invite: String,
     is_host: bool,
     snapshot: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<Vec<RecentRoom>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     history_error: Option<String>,
 }
@@ -197,7 +201,7 @@ async fn host_lobby(
             })
             .await?;
         let hello = json!({"type":"hello","inviteKey":identity.invite_key,"identity":credential,"nickname":nickname,"avatar":avatar});
-        let accepted = opening
+        let mut accepted = opening
             .prepare(diagnostics.measure(
                 RoomPhase::AcceptRoom,
                 AcceptedRoom::connect(gateway, hello, &diagnostics),
@@ -207,7 +211,8 @@ async fn host_lobby(
             id: session_id.clone(),
             invite,
             is_host: true,
-            snapshot: accepted.snapshot().clone(),
+            snapshot: accepted.take_snapshot(),
+            history: None,
             history_error: None,
         };
         let profile = opening
@@ -237,15 +242,7 @@ async fn host_lobby(
     let (info, reply) = published?;
     drop(opening);
     drop(host_start);
-    if let Some(reply) = reply {
-        if let Err(error) = reply.await {
-            emit_room(
-                &app,
-                &session_id,
-                json!({"type":"error","message":profile_sync_error(error)}),
-            );
-        }
-    }
+    report_profile_sync(app, &session_id, reply);
     Ok(info)
 }
 
@@ -289,7 +286,7 @@ async fn join_lobby(
             ))
         })
         .await?;
-    let guest = opening
+    let mut guest = opening
         .prepare(diagnostics.measure(
             RoomPhase::ConnectTunnel,
             // Keep iroh's connection future off the Windows IPC thread stack.
@@ -297,19 +294,17 @@ async fn join_lobby(
         ))
         .await?;
     let hello = json!({"type":"hello","inviteKey":ticket.key,"identity":id,"nickname":name,"avatar":avatar,"playbackAddress":guest.media.to_string()});
-    let (accepted, handoff) = match diagnostics
+    let (mut accepted, handoff) = match diagnostics
         .measure(RoomPhase::AcceptRoom, async {
             let socket = opening
                 .prepare(RoomSocket::open(guest.gateway, &diagnostics))
                 .await?;
-            // A successful Hello immediately joins the target, including on 0.2.6 hosts.
+            // A successful Hello immediately joins the target.
             let handoff = state
                 .rooms
                 .authorize_host_handoff(&opening, confirmed_host_session_id.as_deref())
                 .await?;
-            let accepted = opening
-                .prepare(socket.admit(hello, &diagnostics))
-                .await?;
+            let accepted = opening.prepare(socket.admit(hello, &diagnostics)).await?;
             Ok::<_, JoinError>((accepted, handoff))
         })
         .await
@@ -320,16 +315,17 @@ async fn join_lobby(
             return Err(error);
         }
     };
-    let snapshot = accepted.snapshot().clone();
+    let snapshot = accepted.take_snapshot();
+    let invite = guest.confirmed_invite(&ticket, invite);
     let mut candidate = Some((guest, accepted));
-    if let Err(error) = state
+    let commands = match state
         .rooms
         .replace(&opening, handoff, || {
             let (guest, accepted) = candidate.take().expect("prepared guest");
             diagnostics.mark(RoomPhase::Ready);
             Session {
                 id: session_id.clone(),
-                client: state.activate(app, accepted, &session_id, &diagnostics),
+                client: state.activate(app.clone(), accepted, &session_id, &diagnostics),
                 host: None,
                 guest: Some(guest),
                 diagnostics,
@@ -337,26 +333,34 @@ async fn join_lobby(
         })
         .await
     {
-        let (guest, accepted) = candidate.expect("unpublished guest");
-        drop(accepted);
-        guest.close().await;
-        return Err(error);
-    }
-    drop(opening);
+        Ok(commands) => commands,
+        Err(error) => {
+            let (guest, accepted) = candidate.expect("unpublished guest");
+            drop(accepted);
+            guest.close().await;
+            return Err(error);
+        }
+    };
     let nickname = snapshot["ownerNickname"]
         .as_str()
         .expect("checked by room handshake");
-    let history_error = state
-        .profile
-        .lock()
-        .await
-        .remember_room(&host_id.to_string(), nickname, &invite)
-        .err();
+    let profile = state.profile.lock().await;
+    // A profile edit may have landed while dialing or switching away from the old room.
+    let reply = sync_admitted_profile(&commands, &profile.settings, &name, &avatar);
+    let saved = profile.remember_room(&host_id.to_string(), nickname, &invite);
+    drop(profile);
+    drop(opening);
+    report_profile_sync(app, &session_id, reply);
+    let (history, history_error) = match saved {
+        Ok(rooms) => (Some(rooms), None),
+        Err(error) => (None, Some(error)),
+    };
     Ok(ConnectionInfo {
         id: session_id,
         invite,
         is_host: false,
         snapshot,
+        history,
         history_error,
     })
 }
@@ -549,6 +553,24 @@ fn profile_sync_error(error: String) -> String {
     format!("个人资料已保存在本机。当前房间同步失败，重新加入后将使用新资料。{error}")
 }
 
+fn report_profile_sync(
+    app: AppHandle,
+    session_id: &str,
+    reply: Option<impl std::future::Future<Output = Result<(), String>> + Send + 'static>,
+) {
+    let Some(reply) = reply else { return };
+    let id = session_id.to_owned();
+    tokio::spawn(async move {
+        if let Err(error) = reply.await {
+            emit_room(
+                &app,
+                &id,
+                json!({"type":"error","message":profile_sync_error(error)}),
+            );
+        }
+    });
+}
+
 #[tauri::command]
 async fn set_profile(
     state: State<'_, Desktop>,
@@ -594,54 +616,67 @@ async fn set_audio(
     state: State<'_, Desktop>,
     audio: AudioSettings,
 ) -> Result<Option<String>, String> {
+    let _write = state.audio_write.lock().await;
+    let prepared = state.voice.prepare_settings(&audio).await?;
     let mut profile = state.profile.lock().await;
-    let old = profile.settings.audio.clone();
+    let old = &profile.settings.audio;
     let shortcut_changed = (old.mode == "ptt" || audio.mode == "ptt")
         && (old.mode != audio.mode || old.shortcut != audio.shortcut);
-    let (before, after) = if shortcut_changed {
-        let before = if profile.settings.shortcut_error.is_some() {
-            None
-        } else {
-            shortcut(&old)?
-        };
-        (before, shortcut(&audio)?)
+    let before = *state.active_shortcut.lock().unwrap();
+    let after = if shortcut_changed {
+        shortcut(&audio)?
     } else {
-        (None, None)
+        before
     };
-    if before != after {
-        if let Some(new) = after {
-            app.global_shortcut()
+    if let Some(new) = after.filter(|key| Some(*key) != before) {
+        let shortcuts = app.global_shortcut();
+        if !shortcuts.is_registered(new) {
+            shortcuts
                 .register(new)
-                .map_err(|e| format!("快捷键注册失败：{e}"))?
+                .map_err(|e| format!("快捷键注册失败：{e}"))?;
         }
     }
-    let result = async {
-        state.voice.configure(audio.clone()).await?;
-        let mut next = profile.settings.clone();
-        next.audio = audio;
-        if shortcut_changed {
-            next.shortcut_error = None;
-        }
-        profile.save(next)
-    }
-    .await;
-    if let Err(e) = result {
-        if before != after {
-            if let Some(new) = after {
-                let _ = app.global_shortcut().unregister(new);
-            }
-        }
-        let _ = state.voice.configure(old).await;
-        return Err(e);
-    }
+    // Pair the shortcut change with the gate reset. Never hold this lock during
+    // plugin calls, which dispatch synchronously to the window thread.
+    let result = prepared
+        .commit(|| {
+            save_audio(
+                &mut profile,
+                &audio,
+                shortcut_changed,
+                &state.active_shortcut,
+                after,
+            )
+        })
+        .map(|_| profile.settings.shortcut_error.clone());
+    drop(profile);
     if before != after {
-        state.voice.set_ptt(false);
-        if let Some(key) = before {
+        let obsolete = if result.is_ok() { before } else { after };
+        if let Some(key) = obsolete {
             let _ = app.global_shortcut().unregister(key);
         }
     }
-    Ok(profile.settings.shortcut_error.clone())
+    result
 }
+
+fn save_audio<'a>(
+    profile: &mut Profile,
+    audio: &AudioSettings,
+    shortcut_changed: bool,
+    binding: &'a Mutex<Option<Shortcut>>,
+    after: Option<Shortcut>,
+) -> Result<std::sync::MutexGuard<'a, Option<Shortcut>>, String> {
+    let mut next = profile.settings.clone();
+    next.audio = audio.clone();
+    if shortcut_changed {
+        next.shortcut_error = None;
+    }
+    profile.save(next)?;
+    let mut active = binding.lock().unwrap();
+    *active = after;
+    Ok(active)
+}
+
 fn shortcut(settings: &AudioSettings) -> Result<Option<Shortcut>, String> {
     if settings.mode != "ptt" {
         return Ok(None);
@@ -651,6 +686,66 @@ fn shortcut(settings: &AudioSettings) -> Result<Option<Shortcut>, String> {
         .parse::<Shortcut>()
         .map(Some)
         .map_err(|_| "无效的全局快捷键".into())
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+
+    #[test]
+    fn failed_audio_save_keeps_the_original_ptt_binding_and_device_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = Profile::load(dir.path().to_owned()).unwrap();
+        let original = AudioSettings {
+            mode: "ptt".into(),
+            input_device: "A".into(),
+            ..Default::default()
+        };
+        let requested = AudioSettings {
+            input_device: "B".into(),
+            ..Default::default()
+        };
+        let mut settings = profile.settings.clone();
+        settings.audio = original.clone();
+        profile.save(settings).unwrap();
+        std::fs::create_dir(dir.path().join("settings.new")).unwrap();
+        let active = Mutex::new(shortcut(&original).unwrap());
+        let result = save_audio(&mut profile, &requested, true, &active, None);
+        assert!(result.is_err());
+        assert_eq!(*active.lock().unwrap(), shortcut(&original).unwrap());
+        assert_eq!(profile.settings.audio, original);
+        let disk = Profile::load(dir.path().to_owned()).unwrap();
+        assert_eq!(disk.settings.audio, original);
+    }
+
+    #[test]
+    fn audio_commit_merges_late_profile_edits_and_preserves_an_unresolved_shortcut() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = Profile::load(dir.path().to_owned()).unwrap();
+        profile.settings.audio.mode = "ptt".into();
+        profile.settings.shortcut_error = Some("F8 占用".into());
+        let mut requested = profile.settings.audio.clone();
+        requested.input_gain = 125;
+        profile.settings.nickname = "新昵称".into();
+        profile
+            .settings
+            .peers
+            .insert("peer".into(), PeerGain::default());
+        let active = Mutex::new(None);
+        let guard = save_audio(&mut profile, &requested, false, &active, None).unwrap();
+        assert!(active.try_lock().is_err());
+        drop(guard);
+        assert_eq!(profile.settings.shortcut_error.as_deref(), Some("F8 占用"));
+        let disk = Profile::load(dir.path().to_owned()).unwrap();
+        assert_eq!(disk.settings.audio, requested);
+        assert_eq!(disk.settings.nickname, "新昵称");
+        assert!(disk.settings.peers.contains_key("peer"));
+        requested.shortcut = "F9".into();
+        let new = shortcut(&requested).unwrap();
+        drop(save_audio(&mut profile, &requested, true, &active, new).unwrap());
+        assert_eq!(profile.settings.shortcut_error, None);
+        assert_eq!(*active.lock().unwrap(), new);
+    }
 }
 #[tauri::command]
 async fn set_peer(
@@ -706,9 +801,12 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _, event| {
+                .with_handler(|app, key, event| {
                     if let Some(s) = app.try_state::<Desktop>() {
-                        s.voice.set_ptt(event.state() == ShortcutState::Pressed)
+                        let active = s.active_shortcut.lock().unwrap();
+                        if active.as_ref() == Some(key) {
+                            s.voice.set_ptt(event.state() == ShortcutState::Pressed);
+                        }
                     }
                 })
                 .build(),
@@ -724,13 +822,19 @@ pub fn run() {
                 Some(key) => app
                     .global_shortcut()
                     .register(key)
+                    .map(|()| Some(key))
                     .map_err(|e| format!("按键说话快捷键注册失败，请在声音设置中更换：{e}")),
-                None => Ok(()),
+                None => Ok(None),
             });
-            profile.settings.shortcut_error = hotkey.err();
+            let active_shortcut = hotkey.unwrap_or_else(|error| {
+                profile.settings.shortcut_error = Some(error);
+                None
+            });
             let settings = profile.settings.clone();
             app.manage(Desktop {
                 profile: AsyncMutex::new(profile),
+                audio_write: AsyncMutex::new(()),
+                active_shortcut: Mutex::new(active_shortcut),
                 voice: voice.clone(),
                 diagnostics: Diagnostics::default(),
                 rooms: RoomState::default(),
@@ -739,8 +843,9 @@ pub fn run() {
             });
             tauri::async_runtime::block_on(async {
                 voice
-                    .configure(settings.audio)
+                    .prepare_settings(&settings.audio)
                     .await
+                    .and_then(|prepared| prepared.commit(|| Ok(())))
                     .map_err(std::io::Error::other)?;
                 for (id, gain) in settings.peers {
                     voice

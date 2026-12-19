@@ -105,7 +105,7 @@ const { draft, outbox, recovery, lastChatReceipt, preserve, sendChat, restoreAtt
   useChat(session, snapshot, () => !active.value || blocked.value, error)
 const { queue: queueInvite, discard: discardInvite } = usePendingInvite(
   () => blocked.value || !!panel.value,
-  () => [session.value?.invite, shareLink.value],
+  () => [session.value?.invite, session.value?.sourceInvite, shareLink.value],
   link => {
     askJoin(link)
     if (!active.value) void enter()

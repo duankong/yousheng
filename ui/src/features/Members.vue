@@ -11,18 +11,20 @@ const editId = ref('')
 const edit = computed(() => props.controls.peerSettings(editId.value))
 const draftVolume = ref<number>()
 const volume = computed(() => draftVolume.value ?? edit.value.volume)
+const members = computed(() => props.snapshot.members)
+const selfId = computed(() => props.snapshot.selfId)
+const ownerId = computed(() => props.snapshot.ownerId)
 const visible = computed(() => {
-  const { members, selfId, ownerId } = props.snapshot
-  return members.map(member => {
-    const mine = member.id === selfId
-    const owner = member.id === ownerId
+  return members.value.map(member => {
+    const mine = member.id === selfId.value
+    const owner = member.id === ownerId.value
     const muted = mine ? props.controls.current?.muted : props.peers[member.id]?.muted
     const micPending = mine && props.controls.audioPending('muted')
     const speaking = !muted && props.speakers.includes(member.id)
     return { ...member, mine, owner, muted, speaking, micPending }
   }).sort((first, second) => Number(second.owner) - Number(first.owner))
 })
-watch(() => props.snapshot.members, list => {
+watch(members, list => {
   if (editId.value && !list.some(member => member.id === editId.value)) editId.value = ''
 })
 watch(editId, () => { draftVolume.value = undefined })

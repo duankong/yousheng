@@ -1,4 +1,4 @@
-use super::Session;
+use super::{ClientCommands, Session};
 use crate::lobby::RoomHandoff;
 use serde::Serialize;
 use std::{future::Future, sync::Arc};
@@ -164,7 +164,7 @@ impl RoomState {
         opening: &RoomOpening<'_>,
         handoff: Option<RoomHandoff>,
         publish: impl FnOnce() -> Session,
-    ) -> Result<(), JoinError> {
+    ) -> Result<ClientCommands, JoinError> {
         let mut slot = opening
             .prepare(async { Ok(self.current.write().await) })
             .await?;
@@ -175,8 +175,7 @@ impl RoomState {
         if let Some(session) = slot.take() {
             session.close().await;
         }
-        opening.publish(|| *slot = Some(publish()))?;
-        Ok(())
+        Ok(opening.publish(|| slot.insert(publish()).client.commands.clone())?)
     }
 
     pub(super) async fn leave(&self, session_id: &str) -> Result<(), String> {
@@ -490,7 +489,7 @@ mod tests {
         drop(opening);
 
         let active_id = rooms.current.read().await.as_ref().unwrap().id.clone();
-        let source_admission = guest_login().await.map(|guest| guest.snapshot().clone());
+        let source_admission = guest_login().await.map(|mut guest| guest.take_snapshot());
         rooms.leave("active").await.unwrap();
 
         assert!(blocked_while_reserved);

@@ -25,7 +25,7 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 use tokio::{
-    sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify},
+    sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, MutexGuard, Notify, OwnedMutexGuard},
     task::JoinHandle,
 };
 
@@ -354,10 +354,21 @@ struct ConfigureDevices {
     revision: u64,
     previous: AudioSettings,
     requested: AudioSettings,
-    complete: oneshot::Sender<Result<(), String>>,
+    complete: oneshot::Sender<Result<ReadyCall, String>>,
 }
 
-type ConfigureResult = oneshot::Receiver<Result<(), String>>;
+type ConfigureResult = oneshot::Receiver<Result<ReadyCall, String>>;
+
+struct ReadyCall {
+    // On abort let the live mic resume before WASAPI joins the candidate threads.
+    _source: OwnedMutexGuard<NativeAudioSource>,
+    opened: PreparedAudioIo,
+    room: Arc<Room>,
+    devices: Arc<CallDevices>,
+    stopped: watch::Receiver<Option<StopDevices>>,
+    diagnostics: CallDiagnostics,
+    _handoff: OwnedMutexGuard<()>,
+}
 
 #[derive(Default)]
 struct CallDevices {
@@ -572,27 +583,50 @@ impl AudioControls {
         self.preview.lock().unwrap().input.take()
     }
 
-    fn resume_preview(&self) {
-        let mut preview = self.preview.lock().unwrap();
-        if preview.requested && preview.input.is_none() {
-            let prefs = self.settings.borrow().clone();
-            match self.prepare_preview(&prefs) {
-                Ok(input) => self.install_preview(&mut preview, input),
-                Err(e) => preview_status(&self.app, &e),
+    async fn resume_preview(&self) -> Result<(), String> {
+        {
+            let preview = self.preview.lock().unwrap();
+            if !preview.requested || preview.input.as_ref().is_some_and(|io| !io.failed()) {
+                return Ok(());
             }
         }
+        let prefs = self.settings.borrow().clone();
+        let input = self.prepare_preview(&prefs).await;
+        let mut preview = self.preview.lock().unwrap();
+        if preview.requested
+            && preview.input.as_ref().is_none_or(AudioIo::failed)
+            && self.settings.borrow().input_device == prefs.input_device
+        {
+            self.install_preview(&mut preview, input?);
+        }
+        Ok(())
     }
 
-    fn prepare_preview(&self, prefs: &AudioSettings) -> Result<PreparedAudioIo, String> {
-        let input = self.prepare_io(prefs, None, None)?;
-        input.start()?;
+    async fn prepare_preview(&self, prefs: &AudioSettings) -> Result<PreparedAudioIo, String> {
+        let audio = self.clone();
+        let prefs = prefs.clone();
+        let input = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let input = audio.prepare_io(&prefs, None, None)?;
+            input.start()?;
+            Ok(input)
+        })
+        .await
+        .map_err(|error| format!("麦克风准备失败：{error}"))??;
+        input.ready().await?;
         Ok(input)
     }
 
     fn install_preview(&self, preview: &mut Preview, input: PreparedAudioIo) {
-        drop(preview.input.take());
+        retire_io(preview.input.take());
         preview_status(&self.app, "");
         preview.input = Some(input.activate_preview());
+    }
+}
+
+fn retire_io(old: Option<AudioIo>) {
+    if let Some(old) = old {
+        old.deactivate();
+        tokio::spawn(old.stop());
     }
 }
 
@@ -625,32 +659,21 @@ impl DeviceRecovery {
             if request.is_none() && self.devices.readiness() == DeviceReadiness::Ready {
                 continue;
             }
-            let result = self.replace(request.as_ref(), &mut stopped).await;
-            match (&result, &request) {
-                (Ok(true), request) => {
-                    preview_status(&self.audio.app, "");
-                    if request.is_some() {
-                        self.diagnostics.status(VoiceState::DeviceConfigured);
-                    }
-                }
-                (Err(error), _) => {
-                    let mut current = self.devices.current.lock().unwrap();
-                    if current.io.as_ref().is_none_or(AudioIo::failed) {
-                        current.error = Some(error.clone());
-                    }
-                }
-                _ => {}
-            }
+            let result = self.prepare(request.as_ref(), &mut stopped).await;
             if let Some(request) = request {
                 let mut current = self.devices.current.lock().unwrap();
                 if current.is_requested(Some(request.revision)) {
                     current.pending = None;
                 }
-                let _ = request.complete.send(result.and_then(|installed| {
-                    installed
-                        .then_some(())
-                        .ok_or_else(|| "声音设置变更已取消，请重试".to_owned())
+                drop(current);
+                let _ = request.complete.send(result.and_then(|ready| {
+                    ready.ok_or_else(|| "声音设置变更已取消，请重试".to_owned())
                 }));
+            } else if let Err(error) = result {
+                let mut current = self.devices.current.lock().unwrap();
+                if current.io.as_ref().is_none_or(AudioIo::failed) {
+                    current.error = Some(error);
+                }
             }
             self.devices.changed.notify_one();
         }
@@ -658,7 +681,9 @@ impl DeviceRecovery {
         self.stop_current(old).await;
         let resume_preview = matches!(*stopped.borrow(), Some(StopDevices::ResumePreview));
         if resume_preview {
-            let _ = tokio::task::spawn_blocking(move || self.audio.resume_preview()).await;
+            if let Err(error) = self.audio.resume_preview().await {
+                preview_status(&self.audio.app, &error);
+            }
         }
     }
 
@@ -693,99 +718,92 @@ impl DeviceRecovery {
         )
     }
 
-    async fn replace(
+    async fn prepare(
         &self,
         request: Option<&ConfigureDevices>,
         stopped: &mut watch::Receiver<Option<StopDevices>>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<ReadyCall>, String> {
         let settings = request.map_or_else(
             || self.audio.settings.borrow().clone(),
             |request| request.requested.clone(),
         );
-        // Device recovery can be awaited while the session lock is held.
-        let _handoff = self.audio.speaker_handoff.lock().await;
+        let handoff = tokio::select! {
+            biased;
+            _ = stopped.changed() => return Ok(None),
+            guard = self.audio.speaker_handoff.clone().lock_owned() => guard,
+        };
         if !self.can_replace(request, &settings, stopped) {
-            return Ok(false);
+            return Ok(None);
         }
         let audio = self.audio.clone();
         let prefs = settings.clone();
         let call = self.call.clone();
         let changed = self.devices.changed.clone();
-        let replacement = tokio::task::spawn_blocking(move || {
+        let replacement = tokio::task::spawn_blocking(move || -> Result<_, String> {
             stop_speaker_preview(&audio.speaker_stream);
-            audio.prepare_io(&prefs, Some(&call), Some(changed))
+            let opened = audio.prepare_io(&prefs, Some(&call), Some(changed))?;
+            opened.start()?;
+            Ok(opened)
         })
         .await
         .map_err(|error| format!("声音设备准备失败：{error}"))?;
-        let replacement = match replacement {
-            Ok(replacement) => replacement,
-            Err(error) if self.can_replace(request, &settings, stopped) => return Err(error),
-            Err(_) => return Ok(false),
-        };
-        self.activate_if_current(request, &settings, stopped, replacement)
-            .await
-    }
-
-    async fn activate_if_current(
-        &self,
-        request: Option<&ConfigureDevices>,
-        settings: &AudioSettings,
-        stopped: &mut watch::Receiver<Option<StopDevices>>,
-        replacement: PreparedAudioIo,
-    ) -> Result<bool, String> {
-        let mut replacement = Some(replacement);
-        let result = async {
-            let opened = replacement.as_ref().unwrap();
-            {
-                let current = self.devices.current.lock().unwrap();
-                if !self.is_current(request, settings, stopped, &current) {
-                    return Ok(false);
-                }
-                opened.start()?;
-            }
-            tokio::select! {
+        if !self.can_replace(request, &settings, stopped) {
+            return Ok(None);
+        }
+        let opened = replacement?;
+        tokio::select! {
+            biased;
+            _ = stopped.changed() => return Ok(None),
+            ready = opened.ready() => ready?,
+        }
+        if !self.can_replace(request, &settings, stopped) {
+            return Ok(None);
+        }
+        if request.is_some() {
+            // Drain the in-flight SDK submission before taking the profile lock. A queued
+            // worker must recheck its stream after acquiring this same source.
+            let source = tokio::select! {
                 biased;
-                _ = stopped.changed() => return Ok(false),
-                ready = opened.ready() => ready?,
-            }
-            let old = {
-                let mut current = self.devices.current.lock().unwrap();
-                if !self.is_current(request, settings, stopped, &current) {
-                    return Ok(false);
-                }
-                if let Some(error) = opened.failure() {
-                    return Err(error);
-                }
-                current.take_io()
+                _ = stopped.changed() => return Ok(None),
+                source = self.call.source.clone().lock_owned() => source,
             };
-            self.stop_current(old).await;
-            if !self.can_replace(request, settings, stopped) {
-                return Ok(false);
-            }
-            let audio = self.audio.clone();
-            let preview = tokio::task::spawn_blocking(move || audio.take_preview_for_call()).await;
-            if let Ok(Some(preview)) = preview {
-                preview.stop().await;
-            }
+            return Ok(Some(ReadyCall {
+                _source: source,
+                opened,
+                room: self.room.clone(),
+                devices: self.devices.clone(),
+                stopped: stopped.clone(),
+                diagnostics: self.diagnostics.clone(),
+                _handoff: handoff,
+            }));
+        }
+        let old = {
             let mut current = self.devices.current.lock().unwrap();
-            if !self.is_current(request, settings, stopped, &current) {
-                return Ok(false);
+            if !self.is_current(None, &settings, stopped, &current) {
+                return Ok(None);
             }
-            opened.activate_call(|| {
-                if let Some(request) = request {
-                    self.audio
-                        .apply_settings(&request.previous, request.requested.clone());
-                }
-            })?;
+            if let Some(error) = opened.failure() {
+                return Err(error);
+            }
+            current.take_io()
+        };
+        self.stop_current(old).await;
+        if !self.can_replace(None, &settings, stopped) {
+            return Ok(None);
+        }
+        let audio = self.audio.clone();
+        let preview = tokio::task::spawn_blocking(move || audio.take_preview_for_call()).await;
+        if let Ok(Some(preview)) = preview {
+            preview.stop().await;
+        }
+        let mut current = self.devices.current.lock().unwrap();
+        if self.is_current(None, &settings, stopped, &current) {
+            opened.activate_call()?;
             current.error = None;
-            current.io = Some(replacement.take().unwrap().into_io());
-            Ok(true)
+            current.io = Some(opened.into_io());
+            preview_status(&self.audio.app, "");
         }
-        .await;
-        if let Some(replacement) = replacement {
-            let _ = tokio::task::spawn_blocking(move || drop(replacement)).await;
-        }
-        result
+        Ok(None)
     }
 
     async fn stop_current(&self, old: Option<AudioIo>) {
@@ -828,6 +846,88 @@ pub(crate) async fn join_microphone(
         .await
         .map_err(|e| e.to_string())?;
     Ok((room, events, source))
+}
+
+pub(crate) struct PreparedSettings<'a> {
+    audio: &'a AudioControls,
+    previous: AudioSettings,
+    requested: &'a AudioSettings,
+    target: SettingsTarget<'a>,
+}
+
+enum SettingsTarget<'a> {
+    Call(Box<ReadyCall>),
+    Local {
+        _session: MutexGuard<'a, Option<Session>>,
+        input: Option<Box<PreparedAudioIo>>,
+    },
+}
+
+impl PreparedSettings<'_> {
+    pub(crate) fn commit<T>(self, save: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let Self {
+            audio,
+            previous,
+            requested,
+            target,
+        } = self;
+        match target {
+            SettingsTarget::Call(call) => {
+                let mut current = call.devices.current.lock().unwrap();
+                let (opened, saved) = save_if_ready(call.opened, || {
+                    if call.stopped.borrow().is_some()
+                        || !call_is_active(call.room.connection_state())
+                    {
+                        return Err("语音已断开，请重试声音设置".into());
+                    }
+                    save()
+                })?;
+                retire_io(current.io.take());
+                retire_io(audio.take_preview_for_call());
+                audio.apply_settings(&previous, requested.clone());
+                // A device lost during the write belongs to the committed selection.
+                // Report it through normal recovery, never reopen the old microphone.
+                current.error = opened.activate_call().err();
+                current.io = Some(opened.into_io());
+                drop(current);
+                call.devices.changed.notify_one();
+                call.diagnostics.status(VoiceState::DeviceConfigured);
+                preview_status(&audio.app, "");
+                Ok(saved)
+            }
+            SettingsTarget::Local { _session, input } => {
+                let (input, saved) = if let Some(input) = input {
+                    let (input, saved) = save_if_ready(*input, save)?;
+                    (Some(input), saved)
+                } else {
+                    (None, save()?)
+                };
+                audio.apply_settings(&previous, requested.clone());
+                if let Some(input) = input {
+                    audio.install_preview(&mut audio.preview.lock().unwrap(), input);
+                }
+                Ok(saved)
+            }
+        }
+    }
+}
+
+fn save_if_ready<T>(
+    opened: PreparedAudioIo,
+    save: impl FnOnce() -> Result<T, String>,
+) -> Result<(PreparedAudioIo, T), String> {
+    let result = match opened.failure() {
+        Some(error) => Err(error),
+        None => save(),
+    };
+    match result {
+        Ok(saved) => Ok((opened, saved)),
+        Err(error) => {
+            // WASAPI joins the callback thread on drop. Keep that out of the profile lock.
+            tokio::task::spawn_blocking(move || drop(opened));
+            Err(error)
+        }
+    }
 }
 
 pub struct VoiceEngine {
@@ -894,7 +994,7 @@ impl VoiceEngine {
         }
         self.audio.mix.lock().unwrap().begin_call();
         let call = CallAudio {
-            source,
+            source: Arc::new(AsyncMutex::new(source)),
             capture_timing: Arc::new(CaptureTiming::default()),
             playback_timing: Arc::new(PlaybackTiming::default()),
         };
@@ -959,7 +1059,9 @@ impl VoiceEngine {
             }
             wait_for_audio_close(&mut closing).await;
             status(&self.audio.app, "disconnected", None);
-            self.audio.resume_preview();
+            if let Err(error) = self.audio.resume_preview().await {
+                preview_status(&self.audio.app, &error);
+            }
         }
         wait_for_room_close(&mut closing).await;
     }
@@ -970,26 +1072,28 @@ impl VoiceEngine {
             let current = session.devices.current.lock().unwrap();
             call_owns_input(session.room.connection_state(), current.owns_input())
         });
-        let mut preview = self.audio.preview.lock().unwrap();
-        preview.requested = active;
+        self.audio.preview.lock().unwrap().requested = active;
         self.audio.capture_control.set_monitoring(active);
         if !active || in_call {
-            if preview.input.take().is_some() {
+            let old = self.audio.preview.lock().unwrap().input.take();
+            if old.is_some() {
+                retire_io(old);
                 let _ = self
                     .audio
                     .app
                     .emit("voice-level", serde_json::json!({"level":0}));
             }
             preview_status(&self.audio.app, "");
-        } else if preview.input.as_ref().is_none_or(AudioIo::failed) {
-            let prefs = self.audio.settings.borrow().clone();
-            let input = self.audio.prepare_preview(&prefs)?;
-            self.audio.install_preview(&mut preview, input);
+        } else {
+            self.audio.resume_preview().await?;
         }
         Ok(())
     }
 
-    pub async fn configure(&self, settings: AudioSettings) -> Result<(), String> {
+    pub(crate) async fn prepare_settings<'a>(
+        &'a self,
+        settings: &'a AudioSettings,
+    ) -> Result<PreparedSettings<'a>, String> {
         if !matches!(settings.mode.as_str(), "open" | "activation" | "ptt")
             || settings.threshold > 100
             || settings.input_gain > 200
@@ -998,43 +1102,53 @@ impl VoiceEngine {
             return Err("声音设置超出范围".into());
         }
         let slot = self.session.lock().await;
-        let response = if let Some(session) = slot.as_ref() {
+        let previous = self.audio.settings.borrow().clone();
+        let mut in_call = false;
+        let mut response = None;
+        if let Some(session) = slot.as_ref() {
             let mut current = session.devices.current.lock().unwrap();
-            let old = self.audio.settings.borrow().clone();
             let network = session.room.connection_state();
-            if call_is_active(network) && !old.same_devices(&settings) {
-                Some(current.queue_switch(&session.configure, old, settings.clone())?)
-            } else if call_owns_input(network, current.owns_input()) {
-                self.audio.apply_settings(&old, settings);
-                return Ok(());
+            in_call = call_owns_input(network, current.owns_input());
+            if call_is_active(network) && !previous.same_devices(settings) {
+                response = Some(current.queue_switch(
+                    &session.configure,
+                    previous.clone(),
+                    settings.clone(),
+                )?);
+            }
+        }
+        let target = if let Some(response) = response {
+            drop(slot);
+            let call = response
+                .await
+                .map_err(|_| "语音已断开，请重试声音设置".to_owned())??;
+            SettingsTarget::Call(Box::new(call))
+        } else {
+            let change_input = self
+                .audio
+                .preview
+                .lock()
+                .unwrap()
+                .needs_input_change(in_call, previous.input_device != settings.input_device);
+            let input = if change_input {
+                Some(Box::new(self.audio.prepare_preview(settings).await?))
             } else {
                 None
+            };
+            if previous.output_device != settings.output_device {
+                stop_speaker_preview(&self.audio.speaker_stream);
             }
-        } else {
-            None
+            SettingsTarget::Local {
+                _session: slot,
+                input,
+            }
         };
-        if let Some(response) = response {
-            drop(slot);
-            return response
-                .await
-                .map_err(|_| "语音已断开，请重试声音设置".to_owned())?;
-        }
-        let old = self.audio.settings.borrow().clone();
-        let mut preview = self.audio.preview.lock().unwrap();
-        let input = if preview.needs_input_change(false, old.input_device != settings.input_device)
-        {
-            Some(self.audio.prepare_preview(&settings)?)
-        } else {
-            None
-        };
-        if old.output_device != settings.output_device {
-            stop_speaker_preview(&self.audio.speaker_stream);
-        }
-        self.audio.apply_settings(&old, settings);
-        if let Some(input) = input {
-            self.audio.install_preview(&mut preview, input);
-        }
-        Ok(())
+        Ok(PreparedSettings {
+            audio: &self.audio,
+            previous,
+            requested: settings,
+            target,
+        })
     }
 
     pub async fn preview_speaker_volume(&self, expected_gain: u16) -> Result<(), String> {
@@ -1209,8 +1323,11 @@ mod tests {
             .lock()
             .unwrap()
             .is_requested(Some(request.revision)));
-        request.complete.send(Ok(())).unwrap();
-        assert_eq!(response.await.unwrap(), Ok(()));
+        assert!(request
+            .complete
+            .send(Err("device unavailable".into()))
+            .is_ok());
+        assert!(matches!(response.await.unwrap(), Err(error) if error == "device unavailable"));
     }
 
     fn add_track(mix: &mut Mixer, id: &str, mut samples: VecDeque<i16>) -> TrackSid {
