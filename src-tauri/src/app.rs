@@ -18,6 +18,7 @@ use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
+mod files;
 mod rooms;
 mod updates;
 
@@ -879,6 +880,8 @@ pub fn run() {
             cancel_join,
             leave_lobby,
             lobby_action,
+            files::send_attachment,
+            files::read_attachment,
             get_preferences,
             lobby_connection_details,
             export_call_diagnostics,

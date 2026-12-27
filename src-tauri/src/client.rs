@@ -1,5 +1,5 @@
 use crate::{
-    chat::{ChatMessage, HISTORY_LIMIT},
+    chat::{files::Transfers, ChatMessage, HISTORY_LIMIT},
     diagnostics::{RoomDiagnostics, RoomPhase},
     lobby::ROOM_PROTOCOL,
     voice::VoiceEngine,
@@ -49,6 +49,10 @@ impl Command {
 pub(crate) struct ClientCommands(mpsc::Sender<Command>);
 
 impl ClientCommands {
+    pub(crate) async fn closed(&self) {
+        self.0.closed().await;
+    }
+
     pub(crate) fn send(&self, action: Value) -> impl Future<Output = Result<(), String>> + 'static {
         self.send_before(action, Instant::now() + Duration::from_secs(8))
     }
@@ -186,6 +190,11 @@ fn decode_snapshot(event: &mut Value, cursor: &mut SnapshotCursor) -> Result<(),
     let chat = WireChat::deserialize(&*event).map_err(|_| "房间聊天记录同步失败")?;
     if chat.messages.iter().any(|message| {
         message.time > MAX_JS_DATE_MS
+            || message.attachment.as_ref().is_some_and(|file| {
+                !crate::chat::valid_filename(message.text)
+                    || !(1..=crate::chat::MAX_FILE).contains(&file.size)
+                    || uuid::Uuid::parse_str(message.id).is_err()
+            })
             || [
                 message.id,
                 message.author_id,
@@ -252,6 +261,7 @@ fn retain_chat_delta(snapshot: &mut Value, cursor: &mut SnapshotCursor) -> bool 
 }
 
 pub struct Client {
+    pub(crate) files: Option<Arc<Transfers>>,
     pub(crate) commands: ClientCommands,
     socket: JoinHandle<()>,
     audio: JoinHandle<()>,
@@ -265,6 +275,7 @@ pub(crate) struct RoomSocket {
 pub(crate) struct AcceptedRoom {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     base: String,
+    files: Option<Arc<Transfers>>,
     initial: Value,
     cursor: SnapshotCursor,
 }
@@ -302,7 +313,7 @@ impl RoomSocket {
         let Self { mut ws, base } = self;
         hello["roomProtocol"] = ROOM_PROTOCOL.into();
         let mut cursor = SnapshotCursor::default();
-        let initial = diagnostics
+        let mut initial = diagnostics
             .measure(RoomPhase::FirstRoomSnapshot, async {
                 timeout(Duration::from_secs(10), async {
                     ws.send(Message::Text(hello.to_string().into()))
@@ -323,7 +334,13 @@ impl RoomSocket {
                 .map_err(|_| "房间没有回应".to_owned())?
             })
             .await?;
+        let files = initial
+            .as_object_mut()
+            .and_then(|fields| fields.remove("fileToken"))
+            .and_then(|value| value.as_str().map(|token| Transfers::new(&base, token)))
+            .transpose()?;
         Ok(AcceptedRoom {
+            files,
             ws,
             base,
             initial,
@@ -359,6 +376,7 @@ impl AcceptedRoom {
         let Self {
             mut ws,
             base,
+            files,
             mut cursor,
             ..
         } = self;
@@ -440,6 +458,7 @@ impl AcceptedRoom {
             disconnected(closure);
         });
         Client {
+            files,
             commands: ClientCommands(commands),
             socket,
             audio,
@@ -477,6 +496,7 @@ pub(crate) mod tests {
         let (commands, peer) = mpsc::channel(64);
         (
             Client {
+                files: None,
                 commands: ClientCommands(commands),
                 socket: tokio::spawn(async {}),
                 audio: tokio::spawn(async {}),
@@ -508,6 +528,7 @@ pub(crate) mod tests {
             done.send(()).unwrap();
         });
         let client = Client {
+            files: None,
             commands: ClientCommands(commands),
             socket,
             audio,

@@ -1,3 +1,4 @@
+mod files;
 mod media;
 #[cfg(test)]
 mod tests;
@@ -22,7 +23,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{watch, Mutex, OwnedMutexGuard},
+    sync::{watch, Mutex, OwnedMutexGuard, Semaphore},
     time::{interval_at, timeout, Instant},
 };
 use uuid::Uuid;
@@ -56,6 +57,8 @@ struct Membership {
 
 struct Member {
     session: Uuid,
+    upload: Arc<Semaphore>,
+    downloads: Arc<Semaphore>,
     name: String,
     avatar: String,
     avatar_revision: u64,
@@ -81,6 +84,7 @@ struct Core {
 struct SentSnapshot {
     members_version: Option<u64>,
     last_message: Option<String>,
+    expiry_version: u64,
 }
 
 fn player_id(secret: &str) -> Result<String, &'static str> {
@@ -187,6 +191,14 @@ pub(crate) fn router_with_shutdown(
     };
     let router = Router::new()
         .route("/ws", get(upgrade))
+        .route(
+            "/files",
+            axum::routing::post(files::upload).layer(axum::Extension(Arc::new(Semaphore::new(4)))),
+        )
+        .route(
+            "/files/{id}",
+            get(files::download).layer(axum::Extension(Arc::new(Semaphore::new(8)))),
+        )
         .route("/rtc", get(media::gateway))
         .route("/rtc/{*rest}", get(media::gateway))
         .with_state(state);
@@ -300,6 +312,8 @@ impl Core {
             id.clone(),
             Member {
                 session,
+                upload: Arc::new(Semaphore::new(1)),
+                downloads: Arc::new(Semaphore::new(2)),
                 name: name.into(),
                 avatar,
                 avatar_revision,
@@ -336,6 +350,11 @@ impl Core {
             sent.members_version = Some(self.members_version);
         }
         let history = self.chat.history();
+        // An expired file changes an earlier card, so an append-only delta would miss it.
+        if sent.expiry_version != self.chat.expiry_version {
+            sent.last_message = None;
+            sent.expiry_version = self.chat.expiry_version;
+        }
         let mut start = 0;
         // A missing or evicted cursor needs a full window.
         if let Some(index) = sent
@@ -492,6 +511,7 @@ async fn socket(mut ws: WebSocket, state: Shared) {
     let mut sent_epoch = None;
     let mut retry_voice = false;
     let mut sent = SentSnapshot::default();
+    let mut file_token = Some(session.to_string());
     let period = Duration::from_secs(15);
     let mut heartbeat = interval_at(Instant::now() + period, period);
     let mut last_seen = Instant::now();
@@ -512,6 +532,9 @@ async fn socket(mut ws: WebSocket, state: Shared) {
                 // Include changes coalesced while waiting for the room lock.
                 dirty.mark_unchanged();
                 let mut snapshot = core.snapshot(&id, &mut sent);
+                if let Some(token) = file_token.take() {
+                    snapshot["fileToken"] = json!(token);
+                }
                 if state.media.has_failed() {
                     snapshot["voiceUnavailable"] = json!(VOICE_SERVICE_FAILED);
                 } else if core.voice_cleanup_pending(&id) {

@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [{"label":"main","title":"友声 GroveCall","width":1150,"height":760,"minWidth":760,"minHeight":540,"decorations":false}],
-    "security": {"csp":"default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'"}
+    "security": {"csp":"default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'"}
   },
   "bundle": {
     "active": true,

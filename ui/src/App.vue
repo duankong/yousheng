@@ -370,7 +370,7 @@ watch(offline, message => {
       </div>
 
       <div v-if="active && snapshot && session" :key="session.id" class="workspace">
-        <Chat ref="chat" v-model="draft" :snapshot="snapshot" :host="session.isHost" :outbox="outbox" :busy="blocked"
+        <Chat ref="chat" v-model="draft" :session-id="session.id" :snapshot="snapshot" :host="session.isHost" :outbox="outbox" :busy="blocked"
           @send="sendChat" @restore="restoreAttempt" @dismiss="removeAttempt"
           @edit-profile="openPanel('profile')" @leave="leaveRoom" />
         <Members ref="members" :snapshot="snapshot" :speakers="speakers" :peers="preferences?.peers ?? {}" :controls="audioControls" :busy="blocked"

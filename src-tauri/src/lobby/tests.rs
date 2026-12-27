@@ -75,6 +75,103 @@ impl TestRoom {
     }
 }
 
+#[tokio::test]
+async fn eviction_refreshes_previous_cards_then_resumes_chat_deltas() {
+    use crate::chat::MAX_FILE;
+    let room = TestRoom::start(config()).await;
+    let (_host, host) = room.login('a', "Host").await;
+    let id = host["selfId"].as_str().unwrap();
+    let mut core = room.control.core.lock().await;
+    let mut sent = SentSnapshot::default();
+    core.chat
+        .attach(id, "Host", "old.jpg", bytes::Bytes::from_static(b"image"))
+        .unwrap();
+    let first = core.snapshot(id, &mut sent);
+    let chunk = bytes::Bytes::from(vec![1; MAX_FILE]);
+    for _ in 0..4 {
+        core.chat
+            .attach(id, "Host", "large.bin", chunk.clone())
+            .unwrap();
+    }
+    let full = core.snapshot(id, &mut sent);
+    assert!(full.get("messagesAfter").is_none());
+    assert_eq!(full["messages"][0]["id"], first["messages"][0]["id"]);
+    assert_eq!(full["messages"][0]["attachment"]["expired"], true);
+    core.chat.send(id, "Host", "after").unwrap();
+    let delta = core.snapshot(id, &mut sent);
+    assert_eq!(delta["messagesAfter"], full["messages"][4]["id"]);
+    assert_eq!(delta["messages"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn members_exchange_binary_files_with_session_scoped_access() {
+    use crate::chat::files::Transfers;
+    let room = TestRoom::start(config()).await;
+    let (_host, host) = room.login('a', "主机").await;
+    let (mut guest, peer) = room.login('b', "好友").await;
+    let base = room.url.trim_end_matches("/ws");
+    let sender = Transfers::new(base, host["fileToken"].as_str().unwrap()).unwrap();
+    let receiver = Transfers::new(base, peer["fileToken"].as_str().unwrap()).unwrap();
+    let bytes = include_bytes!("test-avatar.jpg");
+    sender.upload("截图.jpg", bytes).await.unwrap();
+    let snapshot = event(&mut guest, |v| v["messages"][0]["attachment"].is_object()).await;
+    let message = &snapshot["messages"][0];
+    assert_eq!(message["text"], "截图.jpg");
+    assert_eq!(message["authorId"], host["selfId"]);
+    assert_eq!(
+        message["attachment"],
+        json!({"size":bytes.len(),"image":true})
+    );
+    let id = message["id"].as_str().unwrap();
+    // Hold both of this member's download permits, as a stalled response would.
+    let (downloads, upload) = {
+        let core = room.control.core.lock().await;
+        let member = &core.members[peer["selfId"].as_str().unwrap()];
+        (member.downloads.clone(), member.upload.clone())
+    };
+    let preview = receiver.read(id, bytes.len(), true).await.unwrap();
+    assert!(receiver.read(id, 0, false).await.is_err());
+    assert!(receiver.read(id, bytes.len() + 1, false).await.is_err());
+    let stalled = downloads.try_acquire_many(2).unwrap();
+    // The saved image uses the preview bytes. A fresh request for this user is busy.
+    assert_eq!(
+        receiver
+            .read(id, bytes.len(), false)
+            .await
+            .unwrap()
+            .as_ref(),
+        bytes
+    );
+    let uncached = Transfers::new(base, peer["fileToken"].as_str().unwrap()).unwrap();
+    assert!(uncached.read(id, bytes.len(), false).await.is_err());
+    assert_eq!(sender.read(id, bytes.len(), false).await.unwrap(), preview);
+    drop(stalled);
+    assert!(uncached.read(id, bytes.len(), false).await.is_ok());
+    let stalled = upload.try_acquire().unwrap();
+    assert!(receiver.upload("busy.bin", &[1]).await.is_err());
+    drop(stalled);
+    let data = vec![0xab; 512 * 1024];
+    receiver.upload("战术.bin", &data).await.unwrap();
+    let (_late, snapshot) = room.login('c', "新队友").await;
+    assert_eq!(snapshot["messages"][1]["attachment"]["image"], false);
+    assert_eq!(
+        sender
+            .read(
+                snapshot["messages"][1]["id"].as_str().unwrap(),
+                data.len(),
+                false
+            )
+            .await
+            .unwrap()
+            .as_ref(),
+        data
+    );
+    assert!(receiver.upload("../bad", &[1]).await.is_err());
+    let (_replacement, _) = room.login('b', "新连接").await;
+    assert!(uncached.read(id, bytes.len(), false).await.is_err());
+    assert!(receiver.upload("重新发送", &[1]).await.is_err());
+}
+
 impl Drop for TestRoom {
     fn drop(&mut self) {
         self.stop.send_replace(true);

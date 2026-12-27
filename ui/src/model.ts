@@ -17,7 +17,7 @@ export interface Snapshot {
   voiceUnavailable?: string
   voicePending?: string
   members: Member[]
-  messages: { id: string; authorId: string; authorName: string; text: string; time: number }[]
+  messages: { id: string; authorId: string; authorName: string; text: string; time: number; attachment?: { size: number; image: boolean; expired?: boolean } }[]
 }
 
 export type SnapshotUpdate = Omit<Snapshot, 'members'> & { members?: Member[] } & (

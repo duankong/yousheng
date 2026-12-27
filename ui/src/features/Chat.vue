@@ -1,15 +1,54 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowUp, PhoneOff } from 'lucide-vue-next'
+import { invoke } from '@tauri-apps/api/core'
+import Attachment from './Attachment.vue'
+import { ArrowUp, PhoneOff, Paperclip, ImagePlus, X } from 'lucide-vue-next'
 import type { Snapshot } from '../model'
 import PlayerAvatar from './PlayerAvatar.vue'
 import { chatSendHint, type ChatAttempt } from './useChat'
 
-const props = defineProps<{ snapshot: Snapshot; host: boolean; outbox: ChatAttempt[]; busy: boolean }>()
+const props = defineProps<{ snapshot: Snapshot; sessionId: string; host: boolean; outbox: ChatAttempt[]; busy: boolean }>()
 const draft = defineModel<string>({ required: true })
 const emit = defineEmits<{ leave: []; send: []; restore: [id: number]; dismiss: [id: number]; editProfile: [] }>()
 const sendHint = computed(() => chatSendHint(props.outbox, draft.value))
-const canSend = computed(() => !props.busy && !sendHint.value && !!draft.value.trim())
+const picker = ref<HTMLInputElement>()
+const selected = ref<File>()
+const uploading = ref(false)
+const fileError = ref('')
+const canSend = computed(() => !props.busy && (selected.value ? !uploading.value : !sendHint.value && !!draft.value.trim()))
+
+function pick(images: boolean) {
+  const input = picker.value!
+  input.accept = images ? 'image/png,image/jpeg,image/gif,image/webp' : ''
+  input.click()
+}
+function selectFile(file?: File) {
+  if (props.busy || uploading.value) return
+  fileError.value = ''
+  if (!file) {
+    selected.value = undefined
+    focusComposer()
+    return
+  }
+  if (!file.size || file.size > 16 * 1024 * 1024) {
+    selected.value = undefined
+    fileError.value = file.size ? '单个文件最大 16 MiB' : '无法发送空文件'
+    return
+  }
+  if (new TextEncoder().encode(file.name).length > 240) {
+    selected.value = undefined
+    fileError.value = '文件名过长，请缩短后重选'
+    return
+  }
+  selected.value = file
+  focusComposer()
+}
+function paste(event: ClipboardEvent) {
+  const file = event.clipboardData?.files[0]
+  if (!file) return
+  event.preventDefault()
+  selectFile(file)
+}
 const log = ref<HTMLElement>()
 const composer = ref<HTMLTextAreaElement>()
 const history = computed(() => props.snapshot.messages)
@@ -97,10 +136,30 @@ function focusComposer() {
 }
 defineExpose({ focusComposer })
 
-function send() {
+async function send() {
   if (!canSend.value) return
-  emit('send')
+  const file = selected.value
   focusComposer()
+  if (file) {
+    uploading.value = true
+    fileError.value = ''
+    try {
+      const sessionId = props.sessionId
+      const bytes = new TextEncoder().encode(file.name)
+      const name = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+      await invoke('send_attachment', await file.arrayBuffer(), {
+        headers: { 'x-session': sessionId, 'x-filename': name },
+      })
+      selected.value = undefined
+    } catch (reason) {
+      fileError.value = String(reason)
+    } finally {
+      uploading.value = false
+    }
+  } else {
+    fileError.value = ''
+    emit('send')
+  }
 }
 
 function restore(id: number) {
@@ -112,7 +171,8 @@ function restore(id: number) {
 function keydown(event: KeyboardEvent) {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault()
-    if (!event.repeat) send()
+    // An unconfirmed upload needs an explicit retry, even when a text draft is present.
+    if (!event.repeat && !(selected.value && fileError.value)) void send()
   }
 }
 </script>
@@ -133,7 +193,9 @@ function keydown(event: KeyboardEvent) {
             :class="{ mine: msg.mine }" :tabindex="msg.mine ? -1 : undefined" @edit="emit('editProfile')" />
           <div class="message-content" :title="msg.timestamp">
             <header v-if="!msg.mine">{{ msg.authorName }}</header>
-            <p>{{ msg.text }}</p>
+            <p v-if="msg.attachment?.expired">{{ msg.text }} · 附件已过期</p>
+            <Attachment v-else-if="msg.attachment" :session-id="sessionId" :id="msg.id" :name="msg.text" :file="msg.attachment" @resize="restoreScroll" />
+            <p v-else>{{ msg.text }}</p>
           </div>
         </article>
       </template>
@@ -155,11 +217,22 @@ function keydown(event: KeyboardEvent) {
           </template>
         </div>
       </div>
-      <div class="compose-box">
-        <textarea ref="composer" v-model="draft" rows="1" placeholder="发送消息" aria-label="房间消息" title="Enter 发送，Shift + Enter 换行" @keydown="keydown"></textarea>
-        <button class="send" :disabled="!canSend" aria-label="发送消息" title="发送消息"><ArrowUp aria-hidden="true" /></button>
+      <div v-if="selected" class="pending-file">
+        <span>{{ uploading ? '正在发送' : '待发送' }} · {{ selected.name }}</span>
+        <button type="button" class="icon-button" title="取消选择" aria-label="取消选择" :disabled="uploading" @click="selectFile()"><X /></button>
       </div>
-      <p v-if="sendHint" class="send-hint" role="status">{{ sendHint }}</p>
+      <div class="compose-box">
+        <input ref="picker" type="file" hidden @change="selectFile(picker?.files?.[0]); picker!.value = ''" />
+        <button type="button" class="icon-button" :disabled="busy || uploading" title="发送图片" aria-label="发送图片" @click="pick(true)"><ImagePlus /></button>
+        <button type="button" class="icon-button" :disabled="busy || uploading" title="发送文件（最大 16 MiB）" aria-label="发送文件" @click="pick(false)"><Paperclip /></button>
+        <textarea ref="composer" v-model="draft" rows="1" placeholder="发送消息" aria-label="房间消息" title="Enter 发送，Shift + Enter 换行" @keydown="keydown" @paste="paste"></textarea>
+        <button class="send" :disabled="!canSend" :aria-label="selected ? '发送附件' : '发送消息'" :title="selected ? '发送附件' : '发送消息'"><ArrowUp aria-hidden="true" /></button>
+      </div>
+      <div v-if="fileError" class="send-hint file-error" role="alert">{{ fileError }}
+        <button v-if="selected" type="button" class="text-button" :disabled="busy || uploading" @click="send">重试</button>
+        <button v-else type="button" class="text-button" @click="fileError = ''">关闭</button>
+      </div>
+      <p v-else-if="sendHint && !selected" class="send-hint" role="status">{{ sendHint }}</p>
     </form>
   </section>
 </template>
@@ -270,11 +343,16 @@ function keydown(event: KeyboardEvent) {
 .chat-attempt strong { color: var(--ink); }
 .attempt-original { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .attempt-preview { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pending-file { display: flex; align-items: center; gap: 5px; margin: 0 5px 5px; padding-left: 10px; border-radius: 12px; background: var(--accent-soft); font-size: 12px; }
+.pending-file span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.compose-box .icon-button { width: 26px; height: 29px; }
+.composer .icon-button svg { width: 17px; height: 17px; }
+.composer .file-error { color: var(--danger); }
 .compose-box {
   display: flex;
   align-items: flex-end;
   gap: 4px;
-  padding: 5px 5px 5px 15px;
+  padding: 5px 5px 5px 9px;
   border: 1px solid #23344a21;
   border-radius: 22px;
   background: #fffd;
