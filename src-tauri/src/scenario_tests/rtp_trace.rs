@@ -191,6 +191,98 @@ pub(super) fn report_sfu_uplink(
     Ok(())
 }
 
+pub(super) fn report_guest_stall(
+    (started, resumed): super::FaultWindow,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    use std::time::Duration;
+
+    let trace = TRACE
+        .get()
+        .ok_or("guest stall requires RTP tracing")?
+        .lock()
+        .unwrap();
+    let started = started.into_std();
+    let resumed = resumed.into_std();
+    let deadline = deadline.into_std();
+    // Let the in-flight loopback datagrams ahead of the TCP hold drain.
+    let held = started + Duration::from_millis(100)..resumed;
+    let packets = |stage| {
+        trace
+            .events
+            .iter()
+            .filter(|(at, name, _)| *name == stage && held.contains(at))
+            .count()
+    };
+    let sent = packets("guest-out");
+    let forwarded = packets("sfu-in");
+    let reverse = packets("guest-in");
+    let mut last = held.start;
+    let mut longest = Duration::ZERO;
+    for (at, stage, _) in &trace.events {
+        if *stage == "guest-in" && held.contains(at) {
+            longest = longest.max(at.saturating_duration_since(last));
+            last = *at;
+        }
+    }
+    longest = longest.max(resumed.saturating_duration_since(last));
+    println!("during guest stall: {sent} guest SRTP sent, {forwarded} reached SFU, {reverse} reverse received, longest reverse packet gap {longest:?}");
+    if sent == 0 || forwarded != 0 || reverse == 0 {
+        return Err("expected one-way guest uplink interruption".into());
+    }
+    for (phase, window) in [
+        ("before", started - Duration::from_secs(2)..started),
+        ("held", held),
+        ("resumed", resumed..resumed + Duration::from_secs(3)),
+        ("tail", deadline - Duration::from_secs(3)..deadline),
+    ] {
+        for sender in 0..=1 {
+            let mut samples = trace
+                .events
+                .iter()
+                .filter_map(|(at, _, event)| match event {
+                    Event::Rtc {
+                        sender: id, stats, ..
+                    } if *id == sender && window.contains(at) => Some(stats),
+                    _ => None,
+                });
+            let label = if sender == 0 {
+                "host -> guest"
+            } else {
+                "guest -> host"
+            };
+            let missing = || format!("{phase} {label}: insufficient RTC samples");
+            let first = samples.next().ok_or_else(missing)?;
+            let last = samples.next_back().ok_or_else(missing)?;
+            if first.stream.ssrc != last.stream.ssrc {
+                return Err(format!("{phase} {label}: receive stream changed"));
+            }
+            let before = &first.inbound;
+            let after = &last.inbound;
+            let emitted = after
+                .jitter_buffer_emitted_count
+                .saturating_sub(before.jitter_buffer_emitted_count);
+            let delay = |seconds: f64| {
+                if emitted > 0 && seconds >= 0.0 {
+                    format!("{:.1}", seconds * 1_000. / emitted as f64)
+                } else {
+                    "n/a".into()
+                }
+            };
+            println!("{phase} {label}: jitter buffer residence={} ms, target={} ms, minimum={} ms, emitted={emitted}, concealed={} samples",
+                delay(after.jitter_buffer_delay - before.jitter_buffer_delay),
+                delay(after.jitter_buffer_target_delay - before.jitter_buffer_target_delay),
+                delay(after.jitter_buffer_minimum_delay - before.jitter_buffer_minimum_delay),
+                after.concealed_samples.saturating_sub(before.concealed_samples),
+            );
+            if phase == "tail" && emitted == 0 {
+                return Err(format!("{label}: jitter buffer did not resume"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn record(at: Instant, stage: &'static str, event: Event) {
     if let Some(trace) = TRACE.get() {
         let mut trace = trace.lock().unwrap();

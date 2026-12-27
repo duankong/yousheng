@@ -5,7 +5,7 @@ import { AudioWaveform, ChevronsUpDown, Mic, Play, Volume2 } from 'lucide-vue-ne
 import { modes, type Devices } from '../model'
 import { audioGainLimits, type AudioControls } from './useAudioControls'
 
-const props = defineProps<{ controls: AudioControls; level: number; speaking: boolean; connected: boolean; visible: boolean; previewError: string }>()
+const props = defineProps<{ controls: AudioControls; level: number; speaking: boolean; connected: boolean; visible: boolean; previewError: string; callDeviceError: string; callInputActive?: boolean }>()
 const draft = computed(() => props.controls.effective)
 const shortcutEdit = ref<string | null>(null)
 const devices = ref<Devices>()
@@ -20,7 +20,10 @@ const deviceFields = [
   { key: 'outputDevice', list: 'outputs', label: '输出设备', icon: Volume2 },
 ] as const
 type DeviceKey = typeof deviceFields[number]['key']
-const firstDevice = ref<{ key: DeviceKey; id: string }>()
+const devicePair = ref<Partial<Record<DeviceKey, string>>>()
+const switchingDevices = computed(() => props.controls.audioPending('inputDevice') || props.controls.audioPending('outputDevice'))
+const stagedInput = computed(() => devicePair.value?.inputDevice !== undefined)
+const stagedOutput = computed(() => devicePair.value?.outputDevice !== undefined)
 function deviceOptions(endpoints: Devices['inputs']) {
   const options = [{ id: '', name: '系统默认设备' }]
   const originalNames = new Set(endpoints.map(item => item.name))
@@ -36,7 +39,7 @@ function deviceOptions(endpoints: Devices['inputs']) {
   return options
 }
 const deviceMenus = computed(() => deviceFields.map(field => {
-  const saved = firstDevice.value?.key === field.key ? firstDevice.value.id : draft.value?.[field.key] ?? ''
+  const saved = devicePair.value?.[field.key] ?? draft.value?.[field.key] ?? ''
   if (loadingDevices.value) {
     const name = '正在加载设备…'
     return { ...field, options: [{ id: saved, name }], selected: name, saved, missing: false }
@@ -51,22 +54,38 @@ const deviceMenus = computed(() => deviceFields.map(field => {
   return { ...field, options, selected: selected.name, saved, missing }
 }))
 function chooseDevice(key: DeviceKey, id: string) {
-  // A call opens input and output together. When both are gone, wait for a valid pair.
-  if (deviceMenus.value.some(device => device.key !== key && device.missing)) {
-    firstDevice.value = { key, id }
+  const other = key === 'inputDevice' ? 'outputDevice' : 'inputDevice'
+  const selected = devicePair.value?.[other]
+  // Both endpoints can be listed yet fail to open. A pair must reach set_audio together.
+  if (selected !== undefined) {
+    props.controls.change(other, selected)
+    devicePair.value = undefined
+  } else if (devicePair.value || deviceMenus.value.some(device => device.key === other && device.missing)) {
+    if (key === 'outputDevice') props.controls.resetSpeakerPreview()
+    devicePair.value = { [key]: id }
     return
   }
-  if (firstDevice.value) props.controls.change(firstDevice.value.key, firstDevice.value.id)
-  firstDevice.value = undefined
   props.controls.change(key, id)
+}
+function useDefaultDevices() {
+  devicePair.value = undefined
+  // The write queue combines synchronous changes into one set_audio request.
+  props.controls.change('inputDevice', '')
+  props.controls.change('outputDevice', '')
 }
 const monitorProblem = computed(() => props.visible && (props.previewError || props.controls.monitorError))
 const modeKeys = Object.keys(modes) as (keyof typeof modes)[]
-const meter = computed(() => Math.max(0, Math.min(100, props.level)))
+const meter = computed(() => {
+  if (!props.callInputActive && (props.callDeviceError || stagedInput.value)) return 0
+  return Math.max(0, Math.min(100, props.level))
+})
 const meterStatus = computed(() => {
   const current = props.controls.current
   const audio = draft.value
   if (!current || !audio) return ''
+  if (props.callInputActive) return '仍在使用原麦克风'
+  if (stagedInput.value) return '输入设备尚未应用'
+  if (props.callDeviceError) return '通话设备不可用'
   if (audio.inputDevice !== current.inputDevice || audio.inputGain !== current.inputGain ||
       audio.mode !== current.mode || audio.threshold !== current.threshold) return '正在应用输入设置'
   if (monitorProblem.value) return '麦克风不可用'
@@ -76,6 +95,9 @@ const meterStatus = computed(() => {
   return '试音中'
 })
 
+watch(() => props.callDeviceError, error => {
+  if (!error) devicePair.value = undefined
+})
 watch(() => props.controls.current?.inputDevice, () => {
   if (props.visible && props.controls.monitorError) props.controls.monitorMicrophone(true)
 })
@@ -87,7 +109,7 @@ watch(() => props.visible, (visible, _, onCleanup) => {
   props.controls.monitorMicrophone(true)
   onCleanup(() => {
     current = false
-    firstDevice.value = undefined
+    devicePair.value = undefined
     props.controls.monitorMicrophone(false)
     props.controls.resetSpeakerPreview()
   })
@@ -112,6 +134,7 @@ onBeforeUnmount(() => { void flush() })
 <template>
   <section v-if="draft">
     <h2>声音</h2>
+    <p v-if="callDeviceError" class="form-error" role="alert">{{ callDeviceError }}</p>
     <p v-if="deviceError" class="form-error" role="alert">{{ deviceError }}</p>
     <div class="settings-group">
       <label v-for="device in deviceMenus" :key="device.key" class="settings-row device-row">
@@ -119,7 +142,7 @@ onBeforeUnmount(() => { void flush() })
         <span class="device-picker">
           <span class="device-name" aria-hidden="true">{{ device.selected }}</span>
           <ChevronsUpDown aria-hidden="true" />
-          <select :value="device.saved" :title="device.selected" :aria-label="device.label" :disabled="loadingDevices"
+          <select :value="device.saved" :title="device.selected" :aria-label="device.label" :disabled="loadingDevices || switchingDevices"
             @change="chooseDevice(device.key, ($event.target as HTMLSelectElement).value)">
             <optgroup :aria-label="device.label">
               <option v-for="item in device.options" :key="item.id" :value="item.id"
@@ -128,12 +151,23 @@ onBeforeUnmount(() => { void flush() })
           </select>
         </span>
       </label>
-      <p v-if="firstDevice" class="section-description" role="status">请再选择{{ firstDevice.key === 'inputDevice' ? '输出' : '输入' }}设备，两项将一起应用。</p>
+      <p v-if="devicePair" class="section-description" role="status">
+        <template v-if="stagedOutput">请再选择输入设备，两项将一起应用。</template>
+        <template v-else-if="stagedInput">请再选择输出设备，两项将一起应用。</template>
+        <template v-else>请选择新的输入和输出设备，两项将一起应用。</template>
+      </p>
+      <div v-if="callDeviceError || devicePair" class="settings-row device-actions">
+        <button type="button" class="settings-action" :disabled="loadingDevices || switchingDevices"
+          @click="devicePair = devicePair ? undefined : {}">{{ devicePair ? '取消一起更换' : '同时更换输入和输出' }}</button>
+        <button v-if="callDeviceError && (draft.inputDevice || draft.outputDevice)" type="button" class="settings-action" :disabled="switchingDevices"
+          @click="useDefaultDevices">输入和输出一起改用系统默认设备</button>
+      </div>
     </div>
     <div class="settings-group">
       <label v-for="gain in gains" :key="gain.key" class="settings-row range-label" :for="gain.id">
         <span><component :is="gain.icon" aria-hidden="true" />{{ gain.label }}</span>
         <input :id="gain.id" :value="draft[gain.key]" type="range" min="0" :max="audioGainLimits[gain.key]"
+          :disabled="gain.key === 'outputGain' && stagedOutput"
           :aria-label="gain.label + '音量'" :aria-valuetext="draft[gain.key] + '%'"
           :style="{ '--fill': draft[gain.key] / audioGainLimits[gain.key] * 100 + '%' }"
           @input="controls.change(gain.key, ($event.target as HTMLInputElement).valueAsNumber, true)" @change="controls.finishGain(gain.key)" />
@@ -163,7 +197,7 @@ onBeforeUnmount(() => { void flush() })
     </div>
     <div class="settings-group">
       <div class="settings-row">扬声器试听
-        <button class="settings-action" type="button" :aria-disabled="!controls.canPreviewSpeaker" @click="controls.previewSpeaker()">
+        <button class="settings-action" type="button" :disabled="stagedOutput" :aria-disabled="stagedOutput || !controls.canPreviewSpeaker" @click="controls.previewSpeaker()">
           <Play aria-hidden="true" />{{ draft.outputMuted ? '扬声器已静音' : draft.outputGain === 0 ? '音量为零' : '播放提示音' }}
         </button>
       </div>
@@ -254,6 +288,7 @@ onBeforeUnmount(() => { void flush() })
 .segmented button:hover { color: var(--ink); }
 .segmented button[aria-pressed=true] { color: var(--accent-text); font-weight: 600; }
 .device-row { padding-block: 8px; }
+.device-actions { flex-wrap: wrap; }
 .device-row > span:first-child { flex: none; }
 .device-picker {
   position: relative;

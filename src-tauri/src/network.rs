@@ -44,6 +44,9 @@ const FLOW_IDLE: Duration = Duration::from_secs(90);
 const UDP_RECEIVE_RETRY_MIN: Duration = Duration::from_millis(20);
 const UDP_RECEIVE_RETRY_MAX: Duration = Duration::from_secs(1);
 const GUEST_RECEIVE_RETRYING_DELAY: Duration = Duration::from_millis(320);
+// Noq evicts the oldest unsent datagrams first. Allow a full MTU and a
+// short audio burst rather than replaying seconds of queued speech.
+const MEDIA_DATAGRAM_BUFFER: usize = 2 * 1024;
 const MAX_QUEUED_MEDIA_STREAMS: usize = 8;
 const MEDIA_STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const TRANSPORT_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -63,12 +66,18 @@ pub(crate) enum TransportEvent {
         path_id: Option<PathId>,
         path: &'static str,
         rtt_ms: Option<f64>,
+        selected_relay_region: Option<&'static str>,
+        open_ip_paths: usize,
+        quic_path_frames_sent: PathFrames,
+        quic_path_frames_received: PathFrames,
         #[serde(skip_serializing_if = "Option::is_none")]
         host_links: Option<Box<HostLinkSummary>>,
         quic_packets_sent: u64,
         quic_packets_lost: u64,
         quic_udp_payload_bytes_sent: u64,
         quic_udp_payload_bytes_received: u64,
+        quic_receive_idle_ms: u64,
+        quic_receive_stalled: bool,
         quic_datagram_frames_sent: u64,
         quic_datagram_frames_received: u64,
         quic_datagram_send_buffer_free_bytes: usize,
@@ -80,6 +89,7 @@ pub(crate) enum TransportEvent {
         forwarded_udp_stream_queue_admitted_bytes: u64,
         forwarded_udp_receive_admitted_packets: u64,
         forwarded_udp_receive_admitted_bytes: u64,
+        stale_audio_datagrams_discarded: u64,
         forwarded_udp_local_send_errors: u64,
         host_udp_receive_errors: u64,
         host_udp_receive_recoveries: u64,
@@ -138,12 +148,14 @@ struct MediaCounters {
     udp_datagram: UdpPayloadCounters,
     udp_stream_queue: UdpPayloadCounters,
     udp_receive: UdpPayloadCounters,
+    stale_audio: AtomicU64,
     local_send_errors: AtomicU64,
     host_receive_errors: AtomicU64,
     host_receive_recoveries: AtomicU64,
     guest_receive_errors: AtomicU64,
     guest_receive_recoveries: AtomicU64,
     guest_receive_retrying: AtomicBool,
+    receive_progress: Mutex<Option<ReceiveProgress>>,
     oversized: AtomicU64,
     datagram_unavailable: AtomicU64,
     datagram_rejected: AtomicU64,
@@ -156,6 +168,13 @@ struct MediaCounters {
 }
 
 impl MediaCounters {
+    fn path_changed(&self, selected: Option<PathId>) {
+        let mut progress = self.receive_progress.lock().unwrap();
+        if selected.is_none() || progress.as_ref().is_some_and(|p| p.path_id != selected) {
+            *progress = None;
+        }
+    }
+
     async fn forward_to_local_udp(
         &self,
         payload_bytes: usize,
@@ -180,15 +199,41 @@ fn transport_label(address: &TransportAddr) -> &'static str {
     }
 }
 
-fn selected_path(conn: &Connection) -> Option<(&'static str, Duration)> {
-    selected_path_details(conn).map(|(_, path, rtt)| (path, rtt))
+// Counts include retransmissions. Never log endpoint addresses or custom relay URLs.
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct PathFrames {
+    add_address: u64,
+    reach_out: u64,
+    path_challenge: u64,
+    path_response: u64,
 }
 
-fn selected_path_details(conn: &Connection) -> Option<(PathId, &'static str, Duration)> {
-    conn.paths()
-        .iter()
-        .find(|path| path.is_selected())
-        .map(|path| (path.id(), transport_label(path.remote_addr()), path.rtt()))
+impl From<&iroh::endpoint::FrameStats> for PathFrames {
+    fn from(stats: &iroh::endpoint::FrameStats) -> Self {
+        Self {
+            add_address: stats.add_address,
+            reach_out: stats.reach_out,
+            path_challenge: stats.path_challenge,
+            path_response: stats.path_response,
+        }
+    }
+}
+
+fn relay_region(address: &TransportAddr) -> Option<&'static str> {
+    use iroh::defaults::prod;
+    let TransportAddr::Relay(url) = address else {
+        return None;
+    };
+    let host = url.host_str()?.trim_end_matches('.');
+    let region = [
+        (prod::AP_RELAY_HOSTNAME, "aps1"),
+        (prod::EU_RELAY_HOSTNAME, "euc1"),
+        (prod::NA_EAST_RELAY_HOSTNAME, "use1"),
+        (prod::NA_WEST_RELAY_HOSTNAME, "usw1"),
+    ]
+    .into_iter()
+    .find(|(name, _)| name.trim_end_matches('.') == host);
+    Some(region.map_or("other", |(_, label)| label))
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -206,10 +251,67 @@ pub(crate) struct HostLinkSummary {
     pub(crate) stale_links: usize,
     pub(crate) sampled_relay_links: usize,
     pub(crate) slow_relay_links: usize,
+    pub(crate) stalled_links: usize,
     pub(crate) relay_pressure: bool,
 }
 
 const MAX_SAMPLE_AGE: Duration = TRANSPORT_SAMPLE_INTERVAL.saturating_mul(2);
+
+// Only observe at the sampling boundary. Quiet speakers still receive QUIC ACKs.
+// Count silence only while the local bridge keeps offering media on the same path.
+struct ReceiveProgress {
+    at: Instant,
+    path_id: Option<PathId>,
+    sent: u64,
+    received: u64,
+    idle_since: Option<Instant>,
+    last_send: Instant,
+}
+
+impl ReceiveProgress {
+    fn sample(
+        previous: Option<&Self>,
+        at: Instant,
+        path_id: Option<PathId>,
+        sent: u64,
+        received: u64,
+    ) -> Self {
+        let mut sample = Self {
+            at,
+            path_id,
+            sent,
+            received,
+            idle_since: None,
+            last_send: at,
+        };
+        let Some(prev) = previous else { return sample };
+        if path_id.is_none()
+            || path_id != prev.path_id
+            || received != prev.received
+            || sent < prev.sent
+            || at.duration_since(prev.at) >= MAX_SAMPLE_AGE
+        {
+            return sample;
+        }
+        if sent > prev.sent {
+            sample.idle_since = Some(prev.idle_since.unwrap_or(prev.at));
+        } else if at.duration_since(prev.last_send) < Duration::from_millis(500) {
+            // Accelerated diagnostics can sample between Opus DTX packets.
+            sample.last_send = prev.last_send;
+            sample.idle_since = prev.idle_since;
+        }
+        sample
+    }
+
+    fn idle_ms(&self) -> u64 {
+        self.idle_since
+            .map_or(0, |start| self.at.duration_since(start).as_millis() as u64)
+    }
+
+    fn stalled(&self) -> bool {
+        self.idle_ms() >= 4000
+    }
+}
 
 struct HostLinkSample {
     at: Instant,
@@ -218,6 +320,7 @@ struct HostLinkSample {
     rtt_ms: Option<f64>,
     baseline_ms: Option<f64>,
     slow_since: Option<Instant>,
+    stalled: bool,
     sent_bytes: u64,
     send_kbps: Option<f64>,
     queued_datagram_bytes: usize,
@@ -240,6 +343,7 @@ impl HostLinkSample {
             rtt_ms,
             baseline_ms: rtt_ms,
             slow_since: None,
+            stalled: false,
             sent_bytes,
             send_kbps: None,
             queued_datagram_bytes,
@@ -309,6 +413,7 @@ fn host_link_summary(
                 continue;
             }
         };
+        summary.stalled_links += usize::from(sample.stalled);
         if let Some(rtt) = sample.rtt_ms {
             *max_rtt = Some(max_rtt.unwrap_or_default().max(rtt));
         }
@@ -361,11 +466,12 @@ impl HostSnapshot {
                     path_id,
                     path,
                     rtt_ms,
+                    quic_receive_stalled,
                     quic_udp_payload_bytes_sent,
                     quic_datagram_send_buffer_queued_payload_bytes,
                     ..
                 } => {
-                    let sample = HostLinkSample::new(
+                    let mut sample = HostLinkSample::new(
                         self.links.get(&link_id),
                         now,
                         path_id,
@@ -374,6 +480,7 @@ impl HostSnapshot {
                         quic_udp_payload_bytes_sent,
                         quic_datagram_send_buffer_queued_payload_bytes,
                     );
+                    sample.stalled = quic_receive_stalled;
                     self.links.insert(link_id, sample);
                 }
             }
@@ -492,32 +599,56 @@ fn observe_transport(
     // Capture the free space before any bridge packets are sent. Noq subtracts
     // a fixed entry overhead and the current payload bytes, clamped at zero.
     let empty_datagram_space = conn.datagram_send_buffer_space();
-    let mut paths = conn.path_events();
+    let changes = media.clone();
+    let mut paths = conn.path_events().inspect(move |event| match event {
+        PathEvent::Selected { id, .. } => changes.path_changed(Some(*id)),
+        PathEvent::Lagged { .. } => changes.path_changed(None),
+        _ => {}
+    });
     let conn = conn.clone();
     tokio::spawn(async move {
         let source = conn.clone();
         let sample = move |phase| {
-            let (path_id, path, rtt_ms) = selected_path_details(&source)
-                .map(|(id, path, rtt)| (Some(id), path, Some(rtt.as_secs_f64() * 1000.0)))
-                .unwrap_or((None, "unknown", None));
+            let paths = source.paths();
+            let selected = paths.iter().find(|p| p.is_selected());
+            let path_id = selected.as_ref().map(|p| p.id());
+            let address = selected.as_ref().map(|p| p.remote_addr());
             let quic = source.stats();
             let free_datagram_space = source.datagram_send_buffer_space();
             let queued_datagram_bytes = empty_datagram_space.saturating_sub(free_datagram_space);
             let (datagram_packets, datagram_bytes) = media.udp_datagram.sample();
             let (stream_queue_packets, stream_queue_bytes) = media.udp_stream_queue.sample();
             let (receive_packets, receive_bytes) = media.udp_receive.sample();
+            let mut progress = media.receive_progress.lock().unwrap();
+            let next = ReceiveProgress::sample(
+                progress.as_ref(),
+                Instant::now(),
+                path_id,
+                datagram_packets.saturating_add(stream_queue_packets),
+                quic.udp_rx.bytes,
+            );
+            let quic_receive_idle_ms = next.idle_ms();
+            let quic_receive_stalled = next.stalled();
+            *progress = Some(next);
+            drop(progress);
             TransportEvent::Sample {
                 link_id,
                 role,
                 phase,
                 path_id,
-                path,
-                rtt_ms,
+                path: address.map_or("unknown", transport_label),
+                rtt_ms: selected.as_ref().map(|p| p.rtt().as_secs_f64() * 1000.0),
+                selected_relay_region: address.and_then(relay_region),
+                open_ip_paths: paths.iter().filter(|p| p.is_ip()).count(),
+                quic_path_frames_sent: (&quic.frame_tx).into(),
+                quic_path_frames_received: (&quic.frame_rx).into(),
                 host_links: None,
                 quic_packets_sent: quic.sent_packets,
                 quic_packets_lost: quic.lost_packets,
                 quic_udp_payload_bytes_sent: quic.udp_tx.bytes,
                 quic_udp_payload_bytes_received: quic.udp_rx.bytes,
+                quic_receive_idle_ms,
+                quic_receive_stalled,
                 quic_datagram_frames_sent: quic.frame_tx.datagram,
                 quic_datagram_frames_received: quic.frame_rx.datagram,
                 quic_datagram_send_buffer_free_bytes: free_datagram_space,
@@ -529,6 +660,7 @@ fn observe_transport(
                 forwarded_udp_stream_queue_admitted_bytes: stream_queue_bytes,
                 forwarded_udp_receive_admitted_packets: receive_packets,
                 forwarded_udp_receive_admitted_bytes: receive_bytes,
+                stale_audio_datagrams_discarded: media.stale_audio.load(Ordering::Relaxed),
                 forwarded_udp_local_send_errors: media.local_send_errors.load(Ordering::Relaxed),
                 host_udp_receive_errors: media.host_receive_errors.load(Ordering::Relaxed),
                 host_udp_receive_recoveries: media.host_receive_recoveries.load(Ordering::Relaxed),
@@ -698,23 +830,16 @@ fn endpoint_builder(port: u16) -> Builder {
             .bind_addr((Ipv4Addr::UNSPECIFIED, port))
             .expect("first IPv4 bind");
     }
+    let bytes = MEDIA_DATAGRAM_BUFFER;
     #[cfg(test)]
-    let builder = match TEST_DATAGRAM_SEND_BUFFER_BYTES.try_with(|bytes| *bytes) {
-        Ok(bytes) => {
-            // Stay above Noq's 1452-byte default MTU ceiling, so this test
-            // setting changes queue capacity without forcing stream fallback.
-            assert!(
-                bytes >= 2048,
-                "test DATAGRAM buffer must be at least 2048 bytes"
-            );
-            builder.transport_config(
-                iroh::endpoint::QuicTransportConfig::builder()
-                    .datagram_send_buffer_size(bytes)
-                    .build(),
-            )
-        }
-        Err(_) => builder,
-    };
+    let bytes = TEST_DATAGRAM_SEND_BUFFER_BYTES
+        .try_with(|b| *b)
+        .unwrap_or(bytes);
+    let builder = builder.transport_config(
+        iroh::endpoint::QuicTransportConfig::builder()
+            .datagram_send_buffer_size(bytes)
+            .build(),
+    );
     #[cfg(test)]
     let builder = match TEST_RELAY.try_with(Clone::clone) {
         Ok(map) => {
@@ -1188,7 +1313,7 @@ async fn run_host(
         let mut packets = IncomingPackets::default();
         loop {
             let packet = tokio::select! {
-                packet=packets.receive(conn) => packet?,
+                packet=packets.receive(conn, &media_counters) => packet?,
                 _=expire.tick()=>{flows.expire();continue;},
             };
             if packet.len() < 3 {
@@ -1354,19 +1479,94 @@ impl OutgoingPackets {
     }
 }
 
+struct AudioArrival {
+    at: Instant,
+    timestamp: u32,
+    burst_start: Option<Instant>,
+}
+
+impl AudioArrival {
+    fn discard(&mut self, at: Instant, timestamp: u32) -> bool {
+        // Compare elapsed times, never the clocks of the two computers. Opus
+        // timestamps advance at 48 kHz even across DTX.
+        let elapsed = at.duration_since(self.at);
+        let margin = Duration::from_secs(2);
+        if elapsed > margin {
+            let ticks = timestamp.wrapping_sub(self.timestamp);
+            // A packet reordered across the pause must not reset the clock
+            // during catch-up. Outside this burst allow a sender restart.
+            let in_burst = self
+                .burst_start
+                .is_some_and(|start| at - start < Duration::from_millis(8));
+            if in_burst && ticks > i32::MAX as u32 {
+                return false;
+            }
+            let media_ms = u64::from(ticks) / 48;
+            if elapsed > margin + Duration::from_millis(media_ms) {
+                if in_burst {
+                    return true;
+                }
+                // Keep the first packet and allow jitter on capture restart.
+                if self.burst_start.is_none() {
+                    self.burst_start = Some(at);
+                    return false;
+                }
+            }
+        }
+        self.at = at;
+        self.timestamp = timestamp;
+        self.burst_start = None;
+        false
+    }
+}
+
 #[derive(Default)]
 struct IncomingPackets {
     large: FuturesUnordered<BoxFuture<'static, Option<Bytes>>>,
+    audio: HashMap<(u16, u32), AudioArrival>,
 }
 
 impl IncomingPackets {
-    async fn receive(&mut self, conn: &Connection) -> Result<Bytes> {
+    fn stale_audio(&mut self, frame: &[u8], now: Instant) -> bool {
+        // Two-byte flow prefix, then an SRTP header. Only the pinned LiveKit
+        // Opus/RED payload types qualify. Leave RTCP, STUN and DTLS untouched.
+        if frame.len() < 14 || frame[2] >> 6 != 2 || !matches!(frame[3] & 0x7f, 111 | 63) {
+            return false;
+        }
+        let flow = u16::from_be_bytes(frame[..2].try_into().unwrap());
+        let timestamp = u32::from_be_bytes(frame[6..10].try_into().unwrap());
+        let ssrc = u32::from_be_bytes(frame[10..14].try_into().unwrap());
+        let key = (flow, ssrc);
+        if let Some(arrival) = self.audio.get_mut(&key) {
+            return arrival.discard(now, timestamp);
+        }
+        if self.audio.len() == MAX_FLOWS {
+            self.audio.clear();
+        }
+        self.audio.insert(
+            key,
+            AudioArrival {
+                at: now,
+                timestamp,
+                burst_start: None,
+            },
+        );
+        false
+    }
+
+    async fn receive(&mut self, conn: &Connection, media: &MediaCounters) -> Result<Bytes> {
         // Keep partial DTLS/oversize packets across polls without delaying live audio.
         // Eight bounded reads use at most about 512 KiB of payload per peer.
         const MAX_PACKET_READS: usize = 8;
         loop {
             tokio::select! {
-                frame = conn.read_datagram() => return frame.map_err(err),
+                frame = conn.read_datagram() => {
+                    let frame = frame.map_err(err)?;
+                    if !self.stale_audio(&frame, Instant::now()) {
+                        return Ok(frame);
+                    }
+                    media.stale_audio.fetch_add(1, Ordering::Relaxed);
+                },
                 stream = conn.accept_uni(), if self.large.len() < MAX_PACKET_READS => {
                     let mut stream = stream.map_err(err)?;
                     self.large.push(async move {
@@ -1387,8 +1587,13 @@ impl IncomingPackets {
 // A saved relay can be stale before the reopened host's lookup record propagates.
 // Supply extra paths to the same iroh handshake, after the normal routes get a
 // head start. The invitation key is only sent once, after peer authentication.
+const RELAY_FALLBACK_DELAY: Duration = Duration::from_secs(2);
+
 #[derive(Debug)]
-struct RelayFallback(EndpointAddr);
+struct RelayFallback {
+    extra: EndpointAddr,
+    delay: Duration,
+}
 
 fn relay_candidates(address: &EndpointAddr) -> EndpointAddr {
     let relays = default_relay_mode().relay_map();
@@ -1410,13 +1615,14 @@ impl AddressLookup for RelayFallback {
         id: EndpointId,
     ) -> Option<BoxStream<'static, std::result::Result<address_lookup::Item, address_lookup::Error>>>
     {
-        if id != self.0.id || self.0.is_empty() {
+        if id != self.extra.id || self.extra.is_empty() {
             return None;
         }
-        let extra = self.0.clone();
+        let extra = self.extra.clone();
+        let delay = self.delay;
         Some(
             stream::once(async move {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(delay).await;
                 Ok(address_lookup::Item::new(
                     extra.into(),
                     "relay-fallback",
@@ -1442,11 +1648,11 @@ impl GuestEndpoint {
         ticket.refreshed_invite(original, &std::mem::take(&mut self.confirmed_address))
     }
 
-    async fn bind(address: &EndpointAddr) -> Result<RoomEndpoint> {
+    async fn bind(address: &EndpointAddr, delay: Duration) -> Result<RoomEndpoint> {
         let mut extra = relay_candidates(address);
         extra.addrs.retain(|addr| !address.addrs.contains(addr));
         endpoint_builder(0)
-            .address_lookup(RelayFallback(extra))
+            .address_lookup(RelayFallback { extra, delay })
             .bind()
             .await
             .map(RoomEndpoint)
@@ -1475,7 +1681,7 @@ impl GuestEndpoint {
         let result = if let Some(lan) = ticket.preferred_lan() {
             let fallback = async {
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                connect(Self::bind(&lan).await?, lan).await
+                connect(Self::bind(&lan, RELAY_FALLBACK_DELAY).await?, lan).await
             };
             select_ok([original.boxed(), fallback.boxed()])
                 .await
@@ -1502,7 +1708,14 @@ impl GuestEndpoint {
     }
 
     pub async fn start(ticket: &Ticket, diagnostics: &RoomDiagnostics) -> Result<Self> {
-        let ep = Self::bind(&ticket.address).await?;
+        // iroh adds lookup results to the next Initial retransmission. For an
+        // IP-only invite, leave time for LAN, then catch the first retry (~1s).
+        let delay = if ticket.address.relay_urls().next().is_none() {
+            Duration::from_millis(500)
+        } else {
+            RELAY_FALLBACK_DELAY
+        };
+        let ep = Self::bind(&ticket.address, delay).await?;
         if force_relay() {
             timeout(Duration::from_secs(12), ep.online())
                 .await
@@ -1626,7 +1839,7 @@ impl GuestEndpoint {
                         crate::scenario_tests::rtp_trace::packet("guest-out", peer, source.port(), &buf[..n]);
                         if outgoing.send(source.port(),&buf[..n]).is_err(){break}
                     }
-                    received=packets.receive(&media_conn)=>{
+                    received=packets.receive(&media_conn,&media_counters)=>{
                         let Ok(frame)=received else{break};
                         if frame.len()<3 {continue}
                         if let Some(addr)=senders.get(u16::from_be_bytes([frame[0],frame[1]])) {
@@ -1671,11 +1884,24 @@ impl GuestEndpoint {
 
     #[cfg(test)]
     pub(crate) fn selected_transport(&self) -> Option<&'static str> {
-        self.selected_path().map(|(transport, _)| transport)
+        self.selected_path().map(|(transport, ..)| transport)
     }
 
-    pub(crate) fn selected_path(&self) -> Option<(&'static str, Duration)> {
-        selected_path(&self.conn)
+    pub(crate) fn selected_path(&self) -> Option<(&'static str, Duration, bool)> {
+        let paths = self.conn.paths();
+        let path = paths.iter().find(|p| p.is_selected())?;
+        let stalled = self
+            .media_counters
+            .receive_progress
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|sample| {
+                sample.path_id == Some(path.id())
+                    && sample.at.elapsed() <= MAX_SAMPLE_AGE
+                    && sample.stalled()
+            });
+        Some((transport_label(path.remote_addr()), path.rtt(), stalled))
     }
 }
 
@@ -1693,6 +1919,162 @@ mod tests {
     use super::*;
     use iroh::endpoint::QuicTransportConfig;
     use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+
+    #[test]
+    fn old_audio_burst_is_scoped_to_its_flow_and_track() {
+        let mut packets = IncomingPackets::default();
+        let start = Instant::now();
+        let mut stale = |ms, flow, ssrc, pt, ticks: u32| {
+            let mut frame = [0; 16];
+            frame[1] = flow;
+            frame[2] = 0x80;
+            frame[3] = pt;
+            frame[6..10].copy_from_slice(&ticks.to_be_bytes());
+            frame[13] = ssrc;
+            packets.stale_audio(&frame, start + Duration::from_millis(ms))
+        };
+        assert!(!stale(0, 1, 1, 63, 0));
+        assert!(!stale(12_000, 1, 1, 63, 960));
+        assert!(stale(12_001, 1, 1, 63, 1920));
+        assert!(!stale(12_001, 2, 1, 63, 1920));
+        assert!(!stale(12_001, 1, 2, 63, 1920));
+        assert!(!stale(12_001, 1, 1, 200, 1920)); // RTCP
+        assert!(!stale(12_001, 1, 1, 96, 1920));
+        assert!(stale(12_002, 1, 1, 111 | 0x80, 4 * 48_000));
+        // A fresh packet in the same burst must pass immediately.
+        assert!(!stale(12_003, 1, 1, 111, 12 * 48_000));
+        assert!(!stale(12_004, 1, 1, 111, 12 * 48_000 - 960));
+    }
+
+    #[test]
+    fn normal_silence_timestamp_wrap_and_capture_restart_preserve_speech() {
+        let start = Instant::now();
+        let mut clock = AudioArrival {
+            at: start,
+            timestamp: u32::MAX - 959,
+            burst_start: None,
+        };
+        let mut skip = |ms, ticks| clock.discard(start + Duration::from_millis(ms), ticks);
+        assert!(!skip(20, 0));
+        assert!(!skip(8020, 8 * 48_000));
+        assert!(!skip(8021, 8 * 48_000 + 960));
+        // Capture itself stopped. The RTP clock resumes at normal cadence.
+        assert!(!skip(16_020, 8 * 48_000 + 1920));
+        assert!(!skip(16_040, 8 * 48_000 + 2880));
+        assert!(!skip(16_041, 8 * 48_000 + 3840));
+    }
+
+    #[test]
+    fn capture_restart_accepts_a_second_packet_with_ten_ms_jitter() {
+        let start = Instant::now();
+        let mut clock = AudioArrival {
+            at: start,
+            timestamp: 0,
+            burst_start: None,
+        };
+        for (ms, timestamp) in [(8000, 960), (8010, 1920), (8040, 2880)] {
+            assert!(!clock.discard(start + Duration::from_millis(ms), timestamp));
+        }
+    }
+
+    #[test]
+    fn reordered_timestamp_does_not_end_an_old_audio_burst() {
+        let start = Instant::now();
+        let mut clock = AudioArrival {
+            at: start,
+            timestamp: 960,
+            burst_start: None,
+        };
+        let mut skip = |ms, ticks| clock.discard(start + Duration::from_millis(ms), ticks);
+        assert!(!skip(12_000, 1920));
+        assert!(!skip(12_001, 0));
+        assert!(skip(12_002, 2880));
+        assert!(skip(12_003, 3840));
+        assert!(!skip(12_004, 12 * 48_000));
+        // A timestamp reset outside the burst starts a new clock.
+        assert!(!skip(16_000, 0));
+        assert!(!skip(16_001, 960));
+    }
+
+    #[test]
+    fn diagnostics_only_identify_known_relay_regions() {
+        let region = |url: &str| relay_region(&TransportAddr::Relay(url.parse().unwrap()));
+        assert_eq!(region("https://aps1-1.relay.n0.iroh.link"), Some("aps1"));
+        assert_eq!(region("https://euc1-1.relay.n0.iroh.link."), Some("euc1"));
+        assert_eq!(
+            region("https://aps1-1.relay.n0.iroh.link.example"),
+            Some("other")
+        );
+        assert_eq!(region("http://127.0.0.1:9999"), Some("other"));
+        assert_eq!(
+            relay_region(&TransportAddr::Ip("127.0.0.1:42".parse().unwrap())),
+            None
+        );
+    }
+
+    #[test]
+    fn switching_back_or_missing_path_events_clears_receive_history() {
+        let media = MediaCounters::default();
+        let id = Some(PathId::ZERO);
+        let reset = || {
+            *media.receive_progress.lock().unwrap() =
+                Some(ReceiveProgress::sample(None, Instant::now(), id, 1, 1))
+        };
+        reset();
+        media.path_changed(id);
+        assert!(media.receive_progress.lock().unwrap().is_some());
+        media.path_changed(Some(PathId::from(1u32)));
+        media.path_changed(id);
+        assert!(media.receive_progress.lock().unwrap().is_none());
+        reset();
+        media.path_changed(None);
+        assert!(media.receive_progress.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn quic_stall_requires_continuous_outbound_media_and_no_inbound_bytes() {
+        let start = Instant::now();
+        let mut progress = None;
+        let mut observe = |ms, path, sent, received| {
+            let sample = ReceiveProgress::sample(
+                progress.as_ref(),
+                start + Duration::from_millis(ms),
+                path,
+                sent,
+                received,
+            );
+            let result = (sample.idle_ms(), sample.stalled());
+            progress = Some(sample);
+            result
+        };
+        let path = Some(PathId::ZERO);
+        // No media during a quiet call, then some traffic from the peer (e.g. ACKs).
+        for t in [0, 2000, 4000, 6000] {
+            assert!(!observe(t, path, 0, 120).1);
+        }
+        assert!(!observe(8000, path, 20, 120).1);
+        assert_eq!(observe(10000, path, 42, 200), (0, false));
+        // Sample spacing and counters from the field report, including the early tick.
+        assert_eq!(observe(12000, path, 4628, 579289), (0, false));
+        assert_eq!(observe(13999, path, 4654, 579289), (1999, false));
+        assert_eq!(observe(16000, path, 4690, 579289), (4000, true));
+        assert!(observe(17999, path, 4703, 579289).1);
+        assert!(observe(19999, path, 4736, 579289).1);
+        assert!(observe(21999, path, 4755, 579289).1);
+        assert_eq!(observe(24000, path, 4812, 579289), (12000, true));
+        assert_eq!(observe(25999, path, 4836, 609631), (0, false));
+        // A change of path, reset counter or suspended sampler starts a new observation.
+        let next = Some(PathId::from(1u32));
+        assert!(!observe(28000, path, 4900, 609631).1);
+        assert_eq!(observe(30000, next, 4930, 609631), (0, false));
+        assert!(!observe(32000, next, 4960, 609631).1);
+        assert_eq!(observe(34000, next, 5, 609631), (0, false));
+        assert_eq!(observe(41000, next, 30, 609631), (0, false));
+        // One isolated transmission, or a skipped sample, must not qualify.
+        assert!(!observe(43001, next, 31, 609631).1);
+        assert!(!observe(45000, next, 31, 609631).1);
+        assert!(!observe(49000, next, 32, 609631).1);
+    }
 
     #[test]
     fn host_links_detect_sustained_relay_slowdown_even_with_empty_queues() {
@@ -2132,6 +2514,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_only_invite_can_upgrade_the_authenticated_connection_to_direct() {
+        let (server, url) = relay().await;
+        let map = iroh::RelayMap::from_iter([url.clone()]);
+        let (seed, _) = available_host_port();
+        let host = TEST_RELAY
+            .scope(
+                map.clone(),
+                TEST_RELAY_WITH_IP.scope(true, rejoin_host(seed)),
+            )
+            .await;
+        host.wait_for_relay().await.unwrap();
+        let ticket = Ticket {
+            address: EndpointAddr::new(host.ep.id()).with_relay_url(url),
+            key: "a".repeat(64),
+        };
+        let guest = TEST_RELAY
+            .scope(map, TEST_RELAY_WITH_IP.scope(true, rejoin_guest(&ticket)))
+            .await;
+        timeout(
+            Duration::from_secs(6),
+            guest
+                .conn
+                .paths_stream()
+                .wait_any(|path| path.is_ip() && path.is_selected()),
+        )
+        .await
+        .expect("a reachable local host stayed on relay")
+        .expect("the authenticated connection closed during the upgrade");
+        assert!(guest.ep.metrics().socket.paths_relay.get() > 0);
+        guest.close().await;
+        host.close().await;
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejoin_from_an_unresponsive_ip_only_invite_uses_the_first_quic_retry() {
+        let (server, url) = relay().await;
+        let map = iroh::RelayMap::from_iter([url]);
+        let (seed, stale) = available_host_port();
+        let host = TEST_RELAY.scope(map.clone(), rejoin_host(seed)).await;
+        host.wait_for_relay().await.unwrap();
+        // The old socket silently drops packets. Only the local relay reaches the host.
+        let ticket = Ticket {
+            address: EndpointAddr::new(host.ep.id())
+                .with_ip_addr((Ipv4Addr::LOCALHOST, stale.local_addr().unwrap().port()).into()),
+            key: "a".repeat(64),
+        };
+        let join = TEST_RELAY.scope(map, TEST_RELAY_WITH_IP.scope(true, rejoin_guest(&ticket)));
+        let guest = timeout(Duration::from_millis(2500), join)
+            .await
+            .expect("missed the first QUIC retry while waiting for relay candidates");
+        assert_eq!(guest.conn.remote_id(), host.ep.id());
+        assert_eq!(guest.selected_transport(), Some("relay"));
+        guest.close().await;
+        host.close().await;
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn rejoin_via_relay_when_another_room_takes_the_saved_preferred_port() {
         let (server, url) = relay().await;
         let (seed, other) = occupy_preferred_port().await;
@@ -2439,16 +2880,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn smaller_datagram_buffer_sheds_older_media_without_using_streams() {
-        let host = TEST_DATAGRAM_SEND_BUFFER_BYTES
-            .scope(4096, async {
-                endpoint_builder(0)
-                    .relay_mode(iroh::RelayMode::Disabled)
-                    .clear_address_lookup()
-                    .alpns(vec![ALPN.to_vec()])
-                    .bind()
-                    .await
-            })
+    async fn default_datagram_buffer_sheds_older_media_without_using_streams() {
+        let host = endpoint_builder(0)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_address_lookup()
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
             .await
             .unwrap();
         let guest = local_endpoint().bind().await.unwrap();
@@ -2457,14 +2894,14 @@ mod tests {
         let outgoing = OutgoingPackets::new(&host_conn, counters.clone());
 
         let empty_space = host_conn.datagram_send_buffer_space();
-        assert!((2048..=4096).contains(&empty_space));
+        assert!((1900..=2048).contains(&empty_space), "free: {empty_space}");
         // No awaits in this current-thread test until all frames have been submitted.
-        for sequence in 0..12 {
-            outgoing.send(0x1234, &[sequence; 512]).unwrap();
+        for sequence in 0..120 {
+            outgoing.send(0x1234, &[sequence; 155]).unwrap();
         }
         let queued = empty_space.saturating_sub(host_conn.datagram_send_buffer_space());
-        assert!((512..12 * 514).contains(&queued));
-        assert_eq!(counters.udp_datagram.sample(), (12, 12 * 512));
+        assert!((155..120 * 157).contains(&queued));
+        assert_eq!(counters.udp_datagram.sample(), (120, 120 * 155));
         assert_eq!(counters.udp_stream_queue.sample(), (0, 0));
         assert_eq!(counters.datagram_rejected.load(Ordering::Relaxed), 0);
 
@@ -2851,7 +3288,8 @@ mod tests {
         .await
         .unwrap();
         let mut packets = IncomingPackets::default();
-        let mut next = Box::pin(packets.receive(&receiver));
+        let counters = MediaCounters::default();
+        let mut next = Box::pin(packets.receive(&receiver, &counters));
         assert!(futures_util::poll!(&mut next).is_pending());
         let audio = Bytes::from_static(b"fresh audio");
         sender.send_datagram(audio.clone()).unwrap();
@@ -2870,10 +3308,13 @@ mod tests {
         slow.write_all(&payload[20..]).await.unwrap();
         slow.finish().unwrap();
         assert_eq!(
-            &timeout(Duration::from_secs(2), packets.receive(&receiver))
-                .await
-                .unwrap()
-                .unwrap()[..],
+            &timeout(
+                Duration::from_secs(2),
+                packets.receive(&receiver, &counters)
+            )
+            .await
+            .unwrap()
+            .unwrap()[..],
             &payload[..]
         );
         sender.close(0u8.into(), b"done");

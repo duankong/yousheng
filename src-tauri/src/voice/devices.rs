@@ -4,6 +4,53 @@ use cpal::{
 };
 use serde::Serialize;
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DeviceDirection {
+    Input,
+    Output,
+    Both,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DeviceStage {
+    LegacySelection,
+    InvalidSelection,
+    SelectedUnavailable,
+    DefaultUnavailable,
+    Prepare,
+    Open,
+    Start,
+    CallbackTimeout,
+    Callback,
+    Processing,
+}
+
+// Messages may include endpoint names or driver details. Only the enums go into diagnostics.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct DeviceError {
+    pub direction: DeviceDirection,
+    pub stage: DeviceStage,
+    pub message: String,
+}
+
+impl DeviceError {
+    pub(super) fn new(direction: DeviceDirection, stage: DeviceStage, message: String) -> Self {
+        Self {
+            direction,
+            stage,
+            message,
+        }
+    }
+}
+
+impl From<DeviceError> for String {
+    fn from(error: DeviceError) -> Self {
+        error.message
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CallbackPriority {
     #[cfg(windows)]
@@ -71,8 +118,12 @@ pub(super) fn enumerate() -> Result<AudioDevices, String> {
     })
 }
 
-pub(super) fn select(id: &str, input: bool) -> Result<Device, String> {
-    let kind = if input { "麦克风" } else { "播放设备" };
+pub(super) fn select(id: &str, input: bool) -> Result<Device, DeviceError> {
+    let (direction, kind) = if input {
+        (DeviceDirection::Input, "麦克风")
+    } else {
+        (DeviceDirection::Output, "播放设备")
+    };
     let host = cpal::default_host();
     if id.is_empty() {
         let device = if input {
@@ -80,11 +131,31 @@ pub(super) fn select(id: &str, input: bool) -> Result<Device, String> {
         } else {
             host.default_output_device()
         };
-        return device.ok_or_else(|| format!("系统没有可用的{kind}"));
+        return device.ok_or_else(|| {
+            DeviceError::new(
+                direction,
+                DeviceStage::DefaultUnavailable,
+                format!("系统没有可用的{kind}"),
+            )
+        });
     }
-    id.parse()
-        .ok()
-        .and_then(|id| host.device_by_id(&id))
+    // The pre-0.3 ordinal:name format cannot distinguish a replacement microphone.
+    let id = id.parse().map_err(|_| {
+        let legacy = id
+            .split_once(':')
+            .is_some_and(|(ordinal, _)| ordinal.parse::<usize>().is_ok());
+        let (stage, reason) = if legacy {
+            (DeviceStage::LegacySelection, "旧版保存的")
+        } else {
+            (DeviceStage::InvalidSelection, "保存的")
+        };
+        DeviceError::new(
+            direction,
+            stage,
+            format!("{reason}{kind}标识已失效，请在软件设置的「声音」中重新选择"),
+        )
+    })?;
+    host.device_by_id(&id)
         .filter(|device| {
             if input {
                 device.supports_input()
@@ -92,7 +163,13 @@ pub(super) fn select(id: &str, input: bool) -> Result<Device, String> {
                 device.supports_output()
             }
         })
-        .ok_or_else(|| format!("选定的{kind}已断开，请重新选择"))
+        .ok_or_else(|| {
+            DeviceError::new(
+                direction,
+                DeviceStage::SelectedUnavailable,
+                format!("选定的{kind}已断开，请重新连接或在软件设置的「声音」中重新选择"),
+            )
+        })
 }
 
 // Some WASAPI drivers report a float mix format but only accept integer PCM
@@ -172,6 +249,19 @@ fn fallback_configs(
 mod tests {
     use super::*;
     use cpal::SupportedBufferSize;
+
+    #[test]
+    fn legacy_device_selection_requires_explicit_reselection() {
+        for (input, direction) in [
+            (true, DeviceDirection::Input),
+            (false, DeviceDirection::Output),
+        ] {
+            let error = select("1:private-device", input).unwrap_err();
+            assert_eq!(error.direction, direction);
+            assert_eq!(error.stage, DeviceStage::LegacySelection);
+            assert!(!error.message.contains("private-device"));
+        }
+    }
 
     #[test]
     fn mono_usb_speaker_falls_back_to_i16_at_its_native_rate_before_u8() {

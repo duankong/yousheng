@@ -71,6 +71,7 @@ async function createLobby(overrides = {}) {
     lobby,
     chats,
     calls,
+    modules,
     chat() {
       const { useChat } = feature('useChat', modules)
       const chat = useChat(lobby.session, lobby.snapshot, () => !lobby.active.value || lobby.busy.value, lobby.error)
@@ -585,6 +586,221 @@ test('preview errors stay separate from live voice status', async () => {
   push('voice-preview-error', '')
   assert.equal(lobby.previewError.value, '')
   assert.equal(lobby.inVoice.value, true)
+})
+
+test('device failures keep the current call while the audio worker retries locally', async () => {
+  const { lobby, open, push, calls } = await createLobby({ lobby_action() {} })
+  const room = open()
+  room.accept(snapshot([], [{ id: 'host', name: 'Host' }, { id: 'guest', name: 'Guest' }]))
+  await room.connected
+  assert.equal(lobby.active.value, true)
+  push('voice-status', { state: 'connecting' })
+  push('voice-status', { state: 'device-error', direction: 'input', stage: 'legacy_selection', inputActive: false })
+  for (let attempt = 0; attempt < 3; attempt++) await lobby.retryVoice()
+  assert.deepEqual(calls.filter(call => call.command === 'lobby_action'), [])
+  assert.equal(lobby.canRetryVoice.value, false)
+  assert.match(lobby.voice.value.message, /麦克风.*重新选择/)
+  assert.equal(lobby.inVoice.value, false)
+
+  push('voice-status', { state: 'connected' })
+  assert.equal(lobby.inVoice.value, true)
+  assert.equal(lobby.session.value.id, room.id)
+})
+
+test('output failure warns about live capture across retries without exposing driver text', async () => {
+  const { lobby, push } = await createLobby({ get_preferences: () => ({ audio: { muted: false } }) })
+  push('voice-status', { state: 'connected' })
+  push('voice-level', { level: 42 })
+  const failed = { state: 'device-error', direction: 'output', stage: 'callback', inputActive: true, message: 'private driver text' }
+  push('voice-status', failed)
+  assert.match(lobby.voice.value.message, /扬声器.*麦克风仍可能发送声音/)
+  assert.doesNotMatch(lobby.voice.value.message, /private/)
+  assert.equal(lobby.level.value, 42)
+  assert.equal(lobby.canRetryVoice.value, false)
+  push('voice-status', { ...failed, direction: 'input', stage: 'open' })
+  assert.match(lobby.voice.value.message, /重新打开麦克风失败.*原麦克风仍可能发送声音/)
+  lobby.preferences.value.audio.muted = true
+  assert.match(lobby.voice.value.message, /麦克风已静音/)
+  lobby.preferences.value.audio.muted = false
+  push('voice-status', { ...failed, stage: 'open', inputActive: false })
+  assert.equal(lobby.level.value, 0)
+  assert.doesNotMatch(lobby.voice.value.message, /发送声音|private/)
+  push('voice-status', { state: 'connected' })
+  assert.deepEqual(lobby.voice.value, { state: 'connected' })
+})
+
+async function createAudioSettings(devices, setAudio = () => {}) {
+  const { parse, compileScript } = require('vue/compiler-sfc')
+  const audio = { ...devices, mode: 'open', inputGain: 100, outputGain: 100 }
+  const { lobby, calls, modules } = await createLobby({
+    get_preferences: () => ({ nickname: '', audio }),
+    list_devices: () => ({
+      inputs: [{ id: 'mic', name: 'Mic' }, { id: 'new-mic', name: 'New mic' }],
+      outputs: [{ id: 'speaker', name: 'Speaker' }, { id: 'new-speaker', name: 'New speaker' }],
+    }),
+    monitor_microphone() {},
+    preview_speaker_volume() {},
+    set_audio: setAudio,
+  })
+  const controls = feature('useAudioControls', modules)
+  const props = vue.reactive({
+    visible: true, connected: false, level: 42, previewError: '', callDeviceError: '设备启动失败',
+    controls: controls.useAudioControls(lobby.preferences),
+  })
+  const filename = join(__dirname, '../src/features/AudioSettings.vue')
+  const { descriptor } = parse(readFileSync(filename, 'utf8'), { filename })
+  const script = compileScript(descriptor, { id: 'voice', inlineTemplate: true })
+  const compiled = transpileModule(script.content, {
+    compilerOptions: { module: ModuleKind.CommonJS, target: ScriptTarget.ES2022 },
+  }).outputText
+  const exports = {}
+  const imports = { ...modules, 'lucide-vue-next': require('lucide-vue-next'), '../model': { modes: { open: '持续' } }, './useAudioControls': controls }
+  new Function('require', 'exports', compiled)(name => imports[name], exports)
+  const render = exports.default.setup(props, { expose() {} })
+  function nodes(node = render({}, [])) {
+    return [node, ...(Array.isArray(node.children) ? node.children.flatMap(child => nodes(child)) : [])]
+  }
+  await new Promise(resolve => setImmediate(resolve))
+  const writes = () => calls.filter(call => call.command === 'set_audio').map(call => call.args.audio)
+  const button = label => nodes().find(node => node.type === 'button' && node.children.includes(label))
+  const picker = label => nodes().find(node => node.type === 'select' && node.props['aria-label'] === label).props
+  function choose(label, value) {
+    const select = picker(label)
+    assert.equal(select.disabled, false)
+    select.onChange({ target: { value } })
+  }
+  return { audio, props, nodes, calls, writes, button, picker, choose }
+}
+
+test('output failure keeps the installed microphone meter visible through staging and rollback', async () => {
+  const { props, nodes, choose, button } = await createAudioSettings(
+    { inputDevice: 'mic', outputDevice: 'speaker' }, () => { throw new Error('busy') },
+  )
+  props.callDeviceError = '扬声器不可用，麦克风仍可能发送声音。'
+  props.callInputActive = true
+  const meter = () => nodes().find(node => node.props?.role === 'meter').props['aria-valuenow']
+  assert.equal(meter(), 42)
+  assert.ok(!nodes().some(node => node.children === '试音中'))
+  button('同时更换输入和输出').props.onClick()
+  choose('输入设备', 'new-mic')
+  props.level = 57
+  assert.equal(meter(), 57)
+  assert.ok(nodes().some(node => node.children === '仍在使用原麦克风'))
+  choose('输出设备', 'new-speaker')
+  assert.equal(await props.controls.flush(), false)
+  assert.equal(meter(), 57)
+  assert.equal(props.controls.current.inputDevice, 'mic')
+  props.callInputActive = false
+  assert.equal(meter(), 0)
+})
+
+test('a live device error offers one explicit input and output reset even for listed devices', async () => {
+  let defaultsBusy = true
+  const { audio, props, nodes, writes, button } = await createAudioSettings(
+    { inputDevice: 'mic', outputDevice: 'speaker' },
+    () => { if (defaultsBusy) throw new Error('busy') },
+  )
+  assert.equal(props.controls.monitoring, true)
+  assert.ok(nodes().some(node => node.children === props.callDeviceError))
+  assert.ok(!nodes().some(node => node.children === '试音中'))
+  assert.equal(nodes().find(node => node.props?.role === 'meter').props['aria-valuenow'], 0)
+  assert.deepEqual(writes(), [])
+  const reset = () => button('系统默认')
+  const defaults = { ...audio, inputDevice: '', outputDevice: '' }
+  reset().props.onClick()
+  assert.equal(await props.controls.flush(), false)
+  assert.deepEqual(writes(), [defaults])
+  assert.deepEqual(props.controls.effective, audio)
+  defaultsBusy = false
+  reset().props.onClick()
+  assert.equal(await props.controls.flush(), true)
+  assert.deepEqual(writes(), [defaults, defaults])
+  props.callDeviceError = ''
+  props.connected = true
+  assert.ok(nodes().some(node => node.children === '试音中'))
+  nodes().find(node => node.type === 'select').props.onChange({ target: { value: 'mic' } })
+  await props.controls.flush()
+  assert.deepEqual(writes()[2], { ...defaults, inputDevice: 'mic' })
+  assert.equal(reset(), undefined)
+})
+
+test('a call with broken defaults can replace both devices in one write and retry a rejected pair', async () => {
+  const { audio, props, nodes, writes, button, picker, choose, calls } = await createAudioSettings(
+    { inputDevice: '', outputDevice: '' },
+    ({ audio }) => { if (audio.inputDevice === 'mic') throw new Error('mic busy') },
+  )
+  const preview = () => nodes().find(node => node.type === 'button' && 'aria-disabled' in node.props).props
+  button('同时更换输入和输出').props.onClick()
+  choose('输出设备', 'speaker')
+  choose('输出设备', 'new-speaker')
+  await props.controls.flush()
+  assert.deepEqual(writes(), [])
+  assert.deepEqual(props.controls.effective, audio)
+  assert.equal(picker('输出设备').value, 'new-speaker')
+  assert.equal(preview().disabled, true)
+  assert.equal(nodes().find(node => node.props?.id === 'audio-output-gain').props.disabled, true)
+  choose('输入设备', 'mic')
+  assert.equal(picker('输出设备').disabled, true)
+  assert.equal(await props.controls.flush(), false)
+  assert.match(props.controls.writeError, /mic busy/)
+  assert.equal(picker('输入设备').value, '')
+  assert.equal(picker('输出设备').value, '')
+  assert.deepEqual(props.controls.effective, audio)
+  assert.equal(preview().disabled, false)
+
+  button('同时更换输入和输出').props.onClick()
+  choose('输入设备', 'new-mic')
+  assert.ok(nodes().some(node => node.children === '输入设备尚未应用'))
+  choose('输出设备', 'new-speaker')
+  assert.equal(await props.controls.flush(), true)
+  const pair = { ...audio, inputDevice: 'new-mic', outputDevice: 'new-speaker' }
+  assert.deepEqual(writes(), [{ ...pair, inputDevice: 'mic' }, pair])
+  assert.deepEqual(props.controls.current, pair)
+  assert.equal(props.controls.writeError, '')
+  await preview().onClick()
+  assert.equal(calls.at(-1).command, 'preview_speaker_volume')
+})
+
+test('listed device pairs discard uncommitted choices on cancel, tab change or call recovery', async () => {
+  const { audio, props, writes, button, picker, choose, calls } = await createAudioSettings({ inputDevice: 'mic', outputDevice: 'speaker' })
+  props.controls.change('outputGain', 75, true)
+  const preview = props.controls.finishGain('outputGain')
+  button('同时更换输入和输出').props.onClick()
+  choose('输出设备', 'new-speaker')
+  await preview
+  assert.equal(calls.some(call => call.command === 'preview_speaker_volume'), false)
+  button('取消一起更换').props.onClick()
+  assert.equal(picker('输出设备').value, 'speaker')
+
+  button('同时更换输入和输出').props.onClick()
+  choose('输入设备', '')
+  props.visible = false
+  await vue.nextTick()
+  props.visible = true
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(picker('输入设备').value, 'mic')
+  button('同时更换输入和输出').props.onClick()
+  choose('输出设备', 'new-speaker')
+  props.callDeviceError = ''
+  await vue.nextTick()
+  assert.equal(picker('输出设备').value, 'speaker')
+  assert.equal(button('取消一起更换'), undefined)
+  choose('输入设备', 'new-mic')
+  await props.controls.flush()
+  const saved = { ...audio, outputGain: 75 }
+  assert.deepEqual(writes(), [saved, { ...saved, inputDevice: 'new-mic' }])
+})
+
+test('two missing devices still stage the system default and apply it with the other selection', async () => {
+  const { audio, props, writes, choose } = await createAudioSettings({ inputDevice: 'old-mic', outputDevice: 'old-speaker' })
+  props.callDeviceError = ''
+  await vue.nextTick()
+  choose('输入设备', '')
+  await props.controls.flush()
+  assert.deepEqual(writes(), [])
+  choose('输出设备', 'new-speaker')
+  await props.controls.flush()
+  assert.deepEqual(writes(), [{ ...audio, inputDevice: '', outputDevice: 'new-speaker' }])
 })
 
 test('room voice failure overrides late local status and stays scoped to the room', async () => {

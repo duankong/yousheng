@@ -15,7 +15,7 @@ const tabs = [
   { id: 'diagnostics', label: '通话诊断', icon: Activity },
 ] as const
 type Tab = typeof tabs[number]['id']
-const props = defineProps<{ tab: Tab; controls: AudioControls; level: number; speaking: boolean; connected: boolean; previewError: string; peerError?: string; updater: Updater }>()
+const props = defineProps<{ tab: Tab; controls: AudioControls; level: number; speaking: boolean; connected: boolean; previewError: string; callDeviceError: string; callInputActive?: boolean; peerError?: string; updater: Updater }>()
 const emit = defineEmits<{ close: []; tab: [tab: Tab] }>()
 const audioForm = ref<InstanceType<typeof AudioSettingsView>>()
 const content = ref<HTMLElement>()
@@ -81,7 +81,7 @@ async function exportDiagnostics() {
     </div>
     <div id="settings-content" ref="content" class="settings-content" role="region" :aria-labelledby="`settings-${tab}`" tabindex="0">
       <AudioSettingsView ref="audioForm" v-show="tab === 'audio'" class="settings-section" :inert="leaving" :visible="tab === 'audio'" :controls="controls"
-        :level="level" :speaking="speaking" :connected="connected" :preview-error="previewError" />
+        :level="level" :speaking="speaking" :connected="connected" :preview-error="previewError" :call-device-error="callDeviceError" :call-input-active="callInputActive" />
       <section v-if="tab === 'updates'" class="settings-section update-settings">
         <h2>软件更新</h2>
         <div class="app-info">
@@ -113,7 +113,8 @@ async function exportDiagnostics() {
         <h2>通话诊断</h2>
         <p class="section-description">遇到延迟或断音时，可以在退出友声前导出诊断报告。退出后，本机内存中的记录会清空。</p>
         <div class="settings-group">
-          <div class="settings-row">通话状态<strong>{{ connected ? '语音已连接' : '未连接语音' }}</strong></div>
+          <div class="settings-row">通话状态<strong>{{ callDeviceError ? '通话设备异常' : connected ? '语音已连接' : '未连接语音' }}</strong></div>
+          <p v-if="callDeviceError" class="form-error" role="alert">{{ callDeviceError }}</p>
           <div class="settings-row">记录范围<strong>本次运行的最近 30 分钟</strong></div>
         </div>
         <p class="section-description">报告包含音频设备状态、语音收发和网络连接统计，排除录音、聊天内容和邀请链接。文件保存在「下载」文件夹，是否分享由你决定。</p>

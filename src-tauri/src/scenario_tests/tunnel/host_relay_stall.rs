@@ -4,7 +4,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Duration,
 };
@@ -17,6 +17,7 @@ use tokio::{
 
 const BUFFER_LIMIT: usize = 4096;
 const STALL_ENV: &str = "DUIPIN_TEST_HOST_RELAY_STALL_MS";
+const GUEST_STALL_ENV: &str = "DUIPIN_TEST_GUEST_UPLINK_STALL_MS";
 
 pub(in crate::scenario_tests) struct HostRelayStallReport {
     pub started_at: Instant,
@@ -35,7 +36,8 @@ struct HostRelayProbe {
 #[derive(Default)]
 struct HostRelayStats {
     outgoing_bytes: AtomicU64,
-    stall_completed: AtomicBool,
+    closing: AtomicBool,
+    stall_window: OnceLock<(Instant, Instant)>,
 }
 
 // The accounting and trigger belong to the measured scenario. Only its host
@@ -45,19 +47,39 @@ tokio::task_local! {
 }
 
 pub(super) fn requested_stall() -> Result<Option<Duration>, String> {
-    match std::env::var_os(STALL_ENV) {
+    let (name, range) = if guest_uplink_stall_requested() {
+        if std::env::var_os(STALL_ENV).is_some() {
+            return Err("choose one relay stall direction".into());
+        }
+        (GUEST_STALL_ENV, 3_000..=12_000)
+    } else {
+        (STALL_ENV, 1..=5_000)
+    };
+    match std::env::var_os(name) {
         Some(value) => value
             .to_str()
             .and_then(|value| value.parse::<u64>().ok())
-            .filter(|value| (1..=5_000).contains(value))
+            .filter(|value| range.contains(value))
             .map(|value| Some(Duration::from_millis(value)))
-            .ok_or_else(|| format!("{STALL_ENV} must be in 1..=5000 ms")),
+            .ok_or_else(|| format!("{name} must be in {range:?} ms")),
         None => Ok(None),
     }
 }
 
 pub(in crate::scenario_tests) fn host_relay_stall_requested() -> bool {
-    std::env::var_os(STALL_ENV).is_some()
+    std::env::var_os(STALL_ENV).is_some() || guest_uplink_stall_requested()
+}
+
+pub(in crate::scenario_tests) fn guest_uplink_stall_requested() -> bool {
+    std::env::var_os(GUEST_STALL_ENV).is_some()
+}
+
+pub(in crate::scenario_tests) fn stall_window() -> Option<(Instant, Instant)> {
+    HOST_RELAY_PROBE.with(|probe| probe.stats.stall_window.get().copied())
+}
+
+pub(in crate::scenario_tests) fn begin_teardown() {
+    let _ = HOST_RELAY_PROBE.try_with(|probe| probe.stats.closing.store(true, Ordering::Relaxed));
 }
 
 pub(in crate::scenario_tests) fn host_relay_outgoing_bytes() -> Option<u64> {
@@ -88,7 +110,7 @@ pub(in crate::scenario_tests) async fn stall_host_relay(
     .await
     .map_err(|_| "host relay stall timed out")??;
     if report.held_bytes == 0 {
-        return Err("no host-to-relay bytes arrived during the stall".into());
+        return Err("no bytes arrived in the stalled relay direction".into());
     }
     Ok(Some(report))
 }
@@ -124,7 +146,7 @@ pub(super) async fn with_host_proxy<F: Future<Output = Result<(), String>>>(
             if bytes == 0 {
                 return Err("host relay proxy did not carry traffic".into());
             }
-            if duration.is_some() && !stats.stall_completed.load(Ordering::Relaxed) {
+            if duration.is_some() && stats.stall_window.get().is_none() {
                 return Err("requested host relay stall did not complete with held bytes".into());
             }
             Ok(())
@@ -146,7 +168,16 @@ async fn serve(
     tokio::select! {
         biased;
         extra = &mut extra_connect => { extra?; }
-        result = first => { result?; extra_connect.await?; }
+        result = first => {
+            // Windows can reset CONNECT when the endpoints close. Preserve the
+            // finished measurement and let the test flush its trace in that case.
+            if let Err(error) = result {
+                if error.kind() != io::ErrorKind::ConnectionReset || !stats.closing.load(Ordering::Relaxed) {
+                    return Err(error);
+                }
+            }
+            extra_connect.await?;
+        }
     }
     Err(io::Error::other("expected exactly one host CONNECT"))
 }
@@ -215,66 +246,69 @@ async fn connect_and_copy(
         .await?;
     println!("host relay proxy established one CONNECT to {address}");
 
-    let (host_read, mut host_write) = host.split();
-    let (mut relay_read, relay_write) = relay.split();
-    let downstream = async {
-        tokio::io::copy(&mut relay_read, &mut host_write).await?;
-        host_write.shutdown().await
+    let (host_read, host_write) = host.split();
+    let (relay_read, relay_write) = relay.split();
+    // For a single guest, holding relay -> host stalls the guest's uplink,
+    // including QUIC acknowledgements. The opposite TCP half keeps forwarding.
+    let stall = duration.map(|delay| (delay, requests));
+    let (outgoing, incoming) = if guest_uplink_stall_requested() {
+        (None, stall)
+    } else {
+        (stall, None)
     };
     tokio::try_join!(
-        downstream,
-        copy_host_writes(host_read, relay_write, duration, requests, stats)
+        copy_direction(host_read, relay_write, outgoing, stats, true),
+        copy_direction(relay_read, host_write, incoming, stats, false)
     )?;
     Ok(())
 }
 
-async fn copy_host_writes(
-    mut host: tcp::ReadHalf<'_>,
-    mut relay: tcp::WriteHalf<'_>,
-    mut duration: Option<Duration>,
-    mut requests: mpsc::Receiver<StallRequest>,
+async fn copy_direction(
+    mut reader: tcp::ReadHalf<'_>,
+    mut writer: tcp::WriteHalf<'_>,
+    mut stall: Option<(Duration, mpsc::Receiver<StallRequest>)>,
     stats: &HostRelayStats,
+    outgoing: bool,
 ) -> io::Result<()> {
     let mut buffer = [0; BUFFER_LIMIT];
     loop {
         let size = tokio::select! {
             biased;
-            request = requests.recv(), if duration.is_some() => {
-                let Some(request) = request else {
-                    duration = None;
-                    continue;
-                };
+            request = async { stall.as_mut()?.1.recv().await }, if stall.is_some() => {
+                let (delay, _) = stall.take().unwrap();
+                let Some(request) = request else { continue };
                 let started_at = Instant::now();
-                let resume_at = started_at + duration.take().unwrap();
-                requests.close();
+                let resume_at = started_at + delay;
                 // Hold at most a single read. Further bytes stay in the kernel TCP
-                // buffers. The independent downstream copy continues to run.
-                let held_bytes = match timeout_at(resume_at, host.read(&mut buffer)).await {
+                // buffers. The independent reverse copy continues to run.
+                let held_bytes = match timeout_at(resume_at, reader.read(&mut buffer)).await {
                     Ok(result) => result?,
                     Err(_) => 0,
                 };
                 sleep_until(resume_at).await;
                 let resumed_at = Instant::now();
-                relay.write_all(&buffer[..held_bytes]).await?;
-                stats.outgoing_bytes.fetch_add(held_bytes as u64, Ordering::Relaxed);
-                stats.stall_completed.store(held_bytes > 0, Ordering::Relaxed);
+                if held_bytes > 0 {
+                    stats.stall_window.set((started_at, resumed_at)).unwrap();
+                }
                 let _ = request.send(HostRelayStallReport {
                     started_at,
                     resumed_at,
                     held_bytes,
                     buffer_limit: buffer.len(),
                 });
-                continue;
+                held_bytes
             }
-            read = host.read(&mut buffer) => read?,
+            read = reader.read(&mut buffer) => read?,
         };
         if size == 0 {
-            return relay.shutdown().await;
+            return writer.shutdown().await;
         }
-        relay.write_all(&buffer[..size]).await?;
-        stats
-            .outgoing_bytes
-            .fetch_add(size as u64, Ordering::Relaxed);
+        writer.write_all(&buffer[..size]).await?;
+        if outgoing {
+            stats
+                .outgoing_bytes
+                .fetch_add(size as u64, Ordering::Relaxed);
+        }
     }
 }
 

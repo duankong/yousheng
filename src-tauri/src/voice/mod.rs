@@ -32,6 +32,7 @@ use tokio::{
 use crate::diagnostics::Diagnostics;
 use audio::{AudioIo, CallAudio, CaptureControl, PreparedAudioIo, BLOCK, RATE};
 pub use devices::AudioDevices;
+use devices::{DeviceDirection, DeviceError, DeviceStage};
 use diagnostics::{
     CallDiagnostics, CaptureTiming, ConnectingCall, PcmResidenceWindow, PcmStats, PlaybackTiming,
     VoiceState,
@@ -379,7 +380,7 @@ struct CallDevices {
 #[derive(Default)]
 struct CurrentDevices {
     io: Option<AudioIo>,
-    error: Option<String>,
+    error: Option<DeviceError>,
     stopping: bool,
     pending: Option<u64>,
 }
@@ -420,25 +421,61 @@ impl CurrentDevices {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum DeviceReadiness {
     Starting,
     Ready,
-    Failed(String),
+    Failed {
+        direction: DeviceDirection,
+        stage: DeviceStage,
+        input_active: bool,
+    },
+}
+
+impl DeviceReadiness {
+    fn from_status(
+        reopen_error: Option<&DeviceError>,
+        stream_error: Option<DeviceError>,
+        active: bool,
+    ) -> Self {
+        // A failed replacement can report a different direction than the installed stream.
+        if let Some(error) = reopen_error.or(stream_error.as_ref()) {
+            let input_active = active
+                && stream_error
+                    .as_ref()
+                    .is_none_or(|fault| fault.direction == DeviceDirection::Output);
+            Self::Failed {
+                direction: error.direction,
+                stage: error.stage,
+                input_active,
+            }
+        } else if active {
+            Self::Ready
+        } else {
+            Self::Starting
+        }
+    }
+
+    fn needs_retry(&self) -> bool {
+        match self {
+            Self::Starting => true,
+            Self::Ready => false,
+            Self::Failed { stage, .. } => !matches!(
+                stage,
+                DeviceStage::LegacySelection | DeviceStage::InvalidSelection
+            ),
+        }
+    }
 }
 
 impl CallDevices {
     fn readiness(&self) -> DeviceReadiness {
         let current = self.current.lock().unwrap();
-        if let Some(error) = current.io.as_ref().and_then(AudioIo::failure) {
-            DeviceReadiness::Failed(error)
-        } else if current.io.as_ref().is_some_and(AudioIo::active) {
-            DeviceReadiness::Ready
-        } else if let Some(error) = &current.error {
-            DeviceReadiness::Failed(error.clone())
-        } else {
-            DeviceReadiness::Starting
-        }
+        DeviceReadiness::from_status(
+            current.error.as_ref(),
+            current.io.as_ref().and_then(AudioIo::failure),
+            current.io.as_ref().is_some_and(AudioIo::active),
+        )
     }
 
     fn stop(&self, stopped: &watch::Sender<Option<StopDevices>>, end: StopDevices) {
@@ -559,7 +596,7 @@ impl AudioControls {
         settings: &AudioSettings,
         call: Option<&CallAudio>,
         call_changed: Option<Arc<Notify>>,
-    ) -> Result<PreparedAudioIo, String> {
+    ) -> Result<PreparedAudioIo, DeviceError> {
         PreparedAudioIo::open(
             &self.app,
             settings,
@@ -656,7 +693,7 @@ impl DeviceRecovery {
                 },
                 _ = retry.tick() => None,
             };
-            if request.is_none() && self.devices.readiness() == DeviceReadiness::Ready {
+            if request.is_none() && !self.devices.readiness().needs_retry() {
                 continue;
             }
             let result = self.prepare(request.as_ref(), &mut stopped).await;
@@ -666,9 +703,18 @@ impl DeviceRecovery {
                     current.pending = None;
                 }
                 drop(current);
-                let _ = request.complete.send(result.and_then(|ready| {
-                    ready.ok_or_else(|| "声音设置变更已取消，请重试".to_owned())
-                }));
+                if let Err(error) = &result {
+                    self.diagnostics
+                        .status(VoiceState::DeviceConfigurationFailed {
+                            direction: error.direction,
+                            stage: error.stage,
+                        });
+                }
+                let _ = request
+                    .complete
+                    .send(result.map_err(String::from).and_then(|ready| {
+                        ready.ok_or_else(|| "声音设置变更已取消，请重试".to_owned())
+                    }));
             } else if let Err(error) = result {
                 let mut current = self.devices.current.lock().unwrap();
                 if current.io.as_ref().is_none_or(AudioIo::failed) {
@@ -722,7 +768,7 @@ impl DeviceRecovery {
         &self,
         request: Option<&ConfigureDevices>,
         stopped: &mut watch::Receiver<Option<StopDevices>>,
-    ) -> Result<Option<ReadyCall>, String> {
+    ) -> Result<Option<ReadyCall>, DeviceError> {
         let settings = request.map_or_else(
             || self.audio.settings.borrow().clone(),
             |request| request.requested.clone(),
@@ -739,14 +785,20 @@ impl DeviceRecovery {
         let prefs = settings.clone();
         let call = self.call.clone();
         let changed = self.devices.changed.clone();
-        let replacement = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let replacement = tokio::task::spawn_blocking(move || -> Result<_, DeviceError> {
             stop_speaker_preview(&audio.speaker_stream);
             let opened = audio.prepare_io(&prefs, Some(&call), Some(changed))?;
             opened.start()?;
             Ok(opened)
         })
         .await
-        .map_err(|error| format!("声音设备准备失败：{error}"))?;
+        .map_err(|error| {
+            DeviceError::new(
+                DeviceDirection::Both,
+                DeviceStage::Prepare,
+                format!("声音设备准备失败：{error}"),
+            )
+        })?;
         if !self.can_replace(request, &settings, stopped) {
             return Ok(None);
         }
@@ -917,7 +969,7 @@ fn save_if_ready<T>(
     save: impl FnOnce() -> Result<T, String>,
 ) -> Result<(PreparedAudioIo, T), String> {
     let result = match opened.failure() {
-        Some(error) => Err(error),
+        Some(error) => Err(error.message),
         None => save(),
     };
     match result {
@@ -1286,6 +1338,79 @@ mod tests {
         assert!(call_owns_input(ConnectionState::Reconnecting, false));
         assert!(call_owns_input(ConnectionState::Disconnected, true));
         assert!(!call_owns_input(ConnectionState::Disconnected, false));
+    }
+
+    #[test]
+    fn output_failure_tracks_the_installed_microphone_during_retries() {
+        let output = DeviceError::new(
+            DeviceDirection::Output,
+            DeviceStage::Callback,
+            "lost".into(),
+        );
+        let input = DeviceError::new(DeviceDirection::Input, DeviceStage::Open, "busy".into());
+        let failed = |direction, stage, input_active| DeviceReadiness::Failed {
+            direction,
+            stage,
+            input_active,
+        };
+        assert_eq!(
+            DeviceReadiness::from_status(Some(&output), None, false),
+            failed(DeviceDirection::Output, DeviceStage::Callback, false)
+        );
+        assert_eq!(
+            DeviceReadiness::from_status(None, Some(output.clone()), true),
+            failed(DeviceDirection::Output, DeviceStage::Callback, true)
+        );
+        assert_eq!(
+            DeviceReadiness::from_status(Some(&input), Some(output.clone()), true),
+            failed(DeviceDirection::Input, DeviceStage::Open, true)
+        );
+        assert_eq!(
+            DeviceReadiness::from_status(Some(&output), Some(input), true),
+            failed(DeviceDirection::Output, DeviceStage::Callback, false)
+        );
+    }
+
+    #[test]
+    fn reopen_failure_supersedes_the_installed_stream_error_until_recovery() {
+        let old = DeviceError::new(DeviceDirection::Input, DeviceStage::Callback, "lost".into());
+        let latest = DeviceError::new(DeviceDirection::Output, DeviceStage::Open, "busy".into());
+        let first = DeviceReadiness::from_status(None, Some(old.clone()), true);
+        let retry = DeviceReadiness::from_status(Some(&latest), Some(old.clone()), true);
+        assert_eq!(
+            first,
+            DeviceReadiness::Failed {
+                direction: old.direction,
+                stage: old.stage,
+                input_active: false,
+            }
+        );
+        assert_eq!(
+            retry,
+            DeviceReadiness::Failed {
+                direction: latest.direction,
+                stage: latest.stage,
+                input_active: false,
+            }
+        );
+        assert!(retry == DeviceReadiness::from_status(Some(&latest), Some(old), true));
+        assert!(DeviceReadiness::from_status(None, None, true) == DeviceReadiness::Ready);
+    }
+
+    #[test]
+    fn stale_device_ids_wait_for_selection_while_unplugged_devices_retry() {
+        let devices = CallDevices::default();
+        assert!(devices.readiness().needs_retry());
+        for id in ["1:old-mic", "invalid"] {
+            devices.current.lock().unwrap().error = Some(devices::select(id, true).unwrap_err());
+            assert!(!devices.readiness().needs_retry());
+        }
+        devices.current.lock().unwrap().error = Some(DeviceError::new(
+            DeviceDirection::Input,
+            DeviceStage::SelectedUnavailable,
+            "disconnected".into(),
+        ));
+        assert!(devices.readiness().needs_retry());
     }
 
     #[tokio::test]
@@ -1815,7 +1940,7 @@ async fn room_events(
     )));
     let mut network_ready = true;
     let mut connected_once = false;
-    let mut device_failed = false;
+    let mut device_failure = None;
     let mut shown = Some(DeviceReadiness::Starting);
     loop {
         let event = tokio::select! {
@@ -1879,22 +2004,37 @@ async fn room_events(
         match &readiness {
             DeviceReadiness::Starting => {}
             DeviceReadiness::Ready => {
-                if device_failed {
+                if device_failure.take().is_some() {
                     diagnostics.status(VoiceState::DeviceRecovered);
                 }
                 if !connected_once {
                     diagnostics.status(VoiceState::Connected);
                 }
                 connected_once = true;
-                device_failed = false;
                 status(app, "connected", None);
             }
-            DeviceReadiness::Failed(error) => {
-                if !device_failed {
-                    diagnostics.status(VoiceState::DeviceError);
+            DeviceReadiness::Failed {
+                direction,
+                stage,
+                input_active,
+            } => {
+                let failure = (*direction, *stage);
+                if device_failure != Some(failure) {
+                    diagnostics.status(VoiceState::DeviceError {
+                        direction: *direction,
+                        stage: *stage,
+                    });
+                    device_failure = Some(failure);
                 }
-                device_failed = true;
-                status(app, "device-error", Some(error));
+                let _ = app.emit(
+                    "voice-status",
+                    serde_json::json!({
+                        "state": "device-error",
+                        "direction": direction,
+                        "stage": stage,
+                        "inputActive": input_active,
+                    }),
+                );
             }
         }
         shown = Some(readiness);

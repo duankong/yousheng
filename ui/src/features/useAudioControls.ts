@@ -17,8 +17,8 @@ export function useAudioControls(
     const audio = current.value
     if (audio) return { ...audio, ...applying.value, ...pending.value }
   })
-  const writeErrors = reactive(new Map<keyof AudioSettings, string>())
-  const writeError = computed(() => [...writeErrors.values()].at(-1) ?? '')
+  const writeErrors = reactive(new Map<keyof AudioSettings, { message: string; pairedDevices: boolean }>())
+  const writeError = computed(() => [...writeErrors.values()].at(-1)?.message ?? '')
   const speakerError = ref('')
   const previewing = ref(false)
   const canPreviewSpeaker = computed(() => {
@@ -57,15 +57,22 @@ export function useAudioControls(
             preferences.value.audio = { ...preferences.value.audio, ...patch }
             preferences.value.shortcutError = shortcutProblem
           }
+          // A successful device switch also validates the restored half of a failed pair.
+          if (patch.inputDevice !== undefined || patch.outputDevice !== undefined) {
+            for (const key of ['inputDevice', 'outputDevice'] as const) {
+              if (patch[key] === undefined && writeErrors.get(key)?.pairedDevices) keys.push(key)
+            }
+          }
           for (const key of keys) {
             writeErrors.delete(key)
             closeFailures.delete(key)
           }
         } catch (reason) {
           const message = '声音设置未应用：' + String(reason)
+          const pairedDevices = patch.inputDevice !== undefined && patch.outputDevice !== undefined
           for (const key of keys) {
             writeErrors.delete(key)
-            writeErrors.set(key, message)
+            writeErrors.set(key, { message, pairedDevices })
             if (closing) closeFailures.add(key)
           }
           onWriteFailure?.(message)

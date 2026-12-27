@@ -12,7 +12,8 @@ use tokio::{
 
 mod host_relay_stall;
 pub(super) use host_relay_stall::{
-    host_relay_outgoing_bytes, host_relay_stall_requested, stall_host_relay,
+    begin_teardown, guest_uplink_stall_requested, host_relay_outgoing_bytes,
+    host_relay_stall_requested, stall_host_relay, stall_window,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

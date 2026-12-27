@@ -9,7 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{devices, preview_status, AudioSettings, Mixer, Task};
+use super::devices::{self, DeviceDirection, DeviceError, DeviceStage};
+use super::{preview_status, AudioSettings, Mixer, Task};
 use cpal::{
     traits::{DeviceTrait, StreamTrait},
     FromSample, Sample, SampleFormat, SizedSample,
@@ -385,7 +386,7 @@ struct StreamState {
     callbacks: AtomicU8,
     active: AtomicBool,
     active_since: OnceLock<Instant>,
-    fault: Mutex<Option<String>>,
+    fault: Mutex<Option<DeviceError>>,
     changed: Notify,
     call_changed: Option<Arc<Notify>>,
     preview: Option<AppHandle>,
@@ -429,12 +430,12 @@ impl StreamState {
         } else {
             self.active.store(false, Ordering::Release);
         }
-        if let (true, Some(preview), Some(error)) = (active, &self.preview, fault.as_deref()) {
-            preview_status(preview, error);
+        if let (true, Some(preview), Some(error)) = (active, &self.preview, fault.as_ref()) {
+            preview_status(preview, &error.message);
         }
     }
 
-    fn activate_if_healthy(&self) -> Result<(), String> {
+    fn activate_if_healthy(&self) -> Result<(), DeviceError> {
         let fault = self.fault.lock().unwrap();
         if let Some(error) = fault.as_ref() {
             return Err(error.clone());
@@ -443,12 +444,18 @@ impl StreamState {
         Ok(())
     }
 
-    fn fail(&self, error: String) {
+    fn fail(&self, error: DeviceError) {
         let mut fault = self.fault.lock().unwrap();
-        if fault.is_none() {
+        // A later input failure ends the live microphone warning even if playback failed first.
+        let input_lost = self.active()
+            && error.direction == DeviceDirection::Input
+            && fault
+                .as_ref()
+                .is_some_and(|old| old.direction == DeviceDirection::Output);
+        if fault.is_none() || input_lost {
             if self.active() {
                 if let Some(preview) = &self.preview {
-                    preview_status(preview, &error);
+                    preview_status(preview, &error.message);
                 }
                 if let Some(changed) = &self.call_changed {
                     changed.notify_one();
@@ -459,7 +466,7 @@ impl StreamState {
         }
     }
 
-    async fn wait_ready(&self, required: u8) -> Result<(), String> {
+    async fn wait_ready(&self, required: u8) -> Result<(), DeviceError> {
         loop {
             {
                 let fault = self.fault.lock().unwrap();
@@ -488,9 +495,15 @@ fn error_handler(state: &Arc<StreamState>, output: bool) -> ErrorCallback {
         if output {
             state.output_failed.store(true, Ordering::Relaxed);
         }
-        let device = if output { "扬声器" } else { "麦克风" };
-        state.fail(format!(
-            "{device}已停止：{error}，请在声音设置中重新选择设备"
+        let (direction, device) = if output {
+            (DeviceDirection::Output, "扬声器")
+        } else {
+            (DeviceDirection::Input, "麦克风")
+        };
+        state.fail(DeviceError::new(
+            direction,
+            DeviceStage::Callback,
+            format!("{device}已停止：{error}，请在声音设置中重新选择设备"),
         ))
     })
 }
@@ -737,7 +750,7 @@ impl AudioIo {
         self.state.fault.lock().unwrap().is_some()
     }
 
-    pub(super) fn failure(&self) -> Option<String> {
+    pub(super) fn failure(&self) -> Option<DeviceError> {
         self.state.fault.lock().unwrap().clone()
     }
 
@@ -777,7 +790,7 @@ impl PreparedAudioIo {
         mix: Arc<Mutex<Mixer>>,
         call: Option<CallAudio>,
         call_changed: Option<Arc<Notify>>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, DeviceError> {
         let input = devices::select(&prefs.input_device, true)?;
         let state = Arc::new(StreamState {
             preview: call.is_none().then(|| app.clone()),
@@ -796,7 +809,8 @@ impl PreparedAudioIo {
                 state.clone(),
                 error_handler(&state, false)
             )
-        })?;
+        })
+        .map_err(|message| DeviceError::new(DeviceDirection::Input, DeviceStage::Open, message))?;
         let output = if let Some(call) = &call {
             let output = devices::select(&prefs.output_device, false)?;
             let stream = devices::open_stream(&output, false, |format| {
@@ -812,6 +826,9 @@ impl PreparedAudioIo {
                     call.playback_timing.clone(),
                     error_handler(&state, true)
                 )
+            })
+            .map_err(|message| {
+                DeviceError::new(DeviceDirection::Output, DeviceStage::Open, message)
             })?;
             Some(stream)
         } else {
@@ -830,33 +847,53 @@ impl PreparedAudioIo {
         })
     }
 
-    pub(super) fn start(&self) -> Result<(), String> {
+    pub(super) fn start(&self) -> Result<(), DeviceError> {
         if let Some(output) = &self.output {
-            output
-                .play()
-                .map_err(|e| format!("无法启动播放设备：{e}"))?;
+            output.play().map_err(|e| {
+                DeviceError::new(
+                    DeviceDirection::Output,
+                    DeviceStage::Start,
+                    format!("无法启动播放设备：{e}"),
+                )
+            })?;
         }
-        self.input
-            .play()
-            .map_err(|e| format!("无法启动麦克风：{e}"))
+        self.input.play().map_err(|e| {
+            DeviceError::new(
+                DeviceDirection::Input,
+                DeviceStage::Start,
+                format!("无法启动麦克风：{e}"),
+            )
+        })
     }
 
-    pub(super) async fn ready(&self) -> Result<(), String> {
-        let (required, timeout) = if self.output.is_some() {
-            (INPUT_READY | OUTPUT_READY, "等待麦克风和播放设备启动超时")
+    pub(super) async fn ready(&self) -> Result<(), DeviceError> {
+        let required = if self.output.is_some() {
+            INPUT_READY | OUTPUT_READY
         } else {
-            (INPUT_READY, "等待麦克风启动超时")
+            INPUT_READY
         };
         tokio::time::timeout(Duration::from_secs(2), self.state.wait_ready(required))
             .await
-            .map_err(|_| timeout.to_owned())?
+            .map_err(|_| {
+                let (direction, device) =
+                    match required & !self.state.callbacks.load(Ordering::Acquire) {
+                        INPUT_READY => (DeviceDirection::Input, "麦克风"),
+                        OUTPUT_READY => (DeviceDirection::Output, "播放设备"),
+                        _ => (DeviceDirection::Both, "麦克风和播放设备"),
+                    };
+                DeviceError::new(
+                    direction,
+                    DeviceStage::CallbackTimeout,
+                    format!("等待{device}启动超时"),
+                )
+            })?
     }
 
-    pub(super) fn failure(&self) -> Option<String> {
+    pub(super) fn failure(&self) -> Option<DeviceError> {
         self.state.fault.lock().unwrap().clone()
     }
 
-    pub(super) fn activate_call(&self) -> Result<(), String> {
+    pub(super) fn activate_call(&self) -> Result<(), DeviceError> {
         self.state.activate_if_healthy()
     }
 
@@ -882,7 +919,11 @@ impl PreparedAudioIo {
             if let Err(error) =
                 process(&app, settings, control, call, capture, reference, &stream).await
             {
-                stream.fail(error);
+                stream.fail(DeviceError::new(
+                    DeviceDirection::Input,
+                    DeviceStage::Processing,
+                    error,
+                ));
             }
         }));
         AudioIo {
@@ -1106,6 +1147,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn input_fault_after_output_loss_updates_the_live_input_warning() {
+        let state = StreamState::default();
+        state.set_active(true);
+        state.fail(DeviceError::new(
+            DeviceDirection::Output,
+            DeviceStage::Callback,
+            "lost".into(),
+        ));
+        assert!(state.active());
+        state.fail(DeviceError::new(
+            DeviceDirection::Input,
+            DeviceStage::Processing,
+            "stopped".into(),
+        ));
+        let fault = state.fault.lock().unwrap();
+        assert_eq!(fault.as_ref().unwrap().direction, DeviceDirection::Input);
+    }
+
+    #[test]
     fn a_stopped_call_output_rejects_speaker_preview() {
         let state = StreamState::default();
         state.set_active(true);
@@ -1124,12 +1184,14 @@ mod tests {
         assert_eq!(ready.await, Ok(()));
 
         let failed = StreamState::default();
-        failed.fail("input failed".into());
-        failed.callback(INPUT_READY);
-        assert_eq!(
-            failed.wait_ready(INPUT_READY).await,
-            Err("input failed".into())
+        let error = DeviceError::new(
+            DeviceDirection::Input,
+            DeviceStage::Callback,
+            "input failed".into(),
         );
+        failed.fail(error.clone());
+        failed.callback(INPUT_READY);
+        assert_eq!(failed.wait_ready(INPUT_READY).await, Err(error));
     }
 
     #[tokio::test]
@@ -1179,20 +1241,27 @@ mod tests {
         assert!(futures_util::poll!(&mut ready).is_pending());
         state.callback(INPUT_READY);
         assert!(futures_util::poll!(&mut ready).is_pending());
-        state.fail("WASAPI failed to start playback".into());
+        let error = DeviceError::new(
+            DeviceDirection::Output,
+            DeviceStage::Callback,
+            "WASAPI failed to start playback".into(),
+        );
+        state.fail(error.clone());
         state.callback(OUTPUT_READY);
-        assert_eq!(ready.await, Err("WASAPI failed to start playback".into()));
+        assert_eq!(ready.await, Err(error));
 
         let working = StreamState::default();
         working.callback(OUTPUT_READY);
         working.callback(INPUT_READY);
         assert_eq!(working.wait_ready(INPUT_READY | OUTPUT_READY).await, Ok(()));
         assert!(!working.active());
-        working.fail("WASAPI failed after its first output callback".into());
-        assert_eq!(
-            working.activate_if_healthy(),
-            Err("WASAPI failed after its first output callback".into())
+        let error = DeviceError::new(
+            DeviceDirection::Output,
+            DeviceStage::Callback,
+            "WASAPI failed after its first output callback".into(),
         );
+        working.fail(error.clone());
+        assert_eq!(working.activate_if_healthy(), Err(error));
         assert!(!working.active());
     }
 
@@ -1238,7 +1307,9 @@ mod tests {
         );
 
         report(cpal::ErrorKind::DeviceNotAvailable.into());
-        assert!(state.fault.lock().unwrap().is_some());
+        let fault = state.fault.lock().unwrap().clone().unwrap();
+        assert_eq!(fault.direction, DeviceDirection::Output);
+        assert_eq!(fault.stage, DeviceStage::Callback);
         assert!(!state.request_speaker(0.5));
         assert_eq!(state.speaker_preview.load(Ordering::Relaxed), 0);
     }

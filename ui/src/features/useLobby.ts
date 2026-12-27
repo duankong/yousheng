@@ -20,6 +20,18 @@ interface RoomOpening {
 
 const syncFailure = '房间同步失败，请重新加入房间'
 
+function deviceMessage(status: VoiceStatus, muted: boolean) {
+  const device = status.direction === 'output' ? '扬声器' : status.direction === 'input' ? '麦克风' : '音频设备'
+  if (status.inputActive) {
+    const problem = status.direction === 'output' ? '扬声器不可用' : `重新打开${device}失败`
+    return problem + (muted ? '，原麦克风已静音。' : '，原麦克风仍可能发送声音。')
+  }
+  if (status.stage === 'legacy_selection' || status.stage === 'invalid_selection') {
+    return `保存的${device}标识已失效，请在声音设置中重新选择。`
+  }
+  return `${device}不可用，请检查设备或在声音设置中重新选择。`
+}
+
 function drain(updates: RoomUpdate[], previous?: Snapshot) {
   if (updates.length > 1) updates.sort((a, b) => a.sequence - b.sequence)
   let next = previous
@@ -80,10 +92,15 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
     const room = snapshot.value
     if (room?.voiceUnavailable) return { state: 'failed', message: room.voiceUnavailable }
     if (room?.voicePending) return { state: 'reconnecting', message: room.voicePending }
+    const status = localVoice.value
+    if (status.state === 'device-error') {
+      return { ...status, message: deviceMessage(status, !!preferences.value?.audio?.muted) }
+    }
     return localVoice.value
   })
+  // DeviceRecovery owns local retries. A lobby retry would replace the live RTC session.
   const canRetryVoice = computed(() => !snapshot.value?.voiceUnavailable && !snapshot.value?.voicePending &&
-    ['device-error', 'error', 'failed', 'disconnected'].includes(voice.value.state))
+    ['error', 'failed', 'disconnected'].includes(voice.value.state))
   const previewError = ref('')
   const joinStatus = ref<'waiting' | 'cancelling' | 'finishing'>()
   const confirmHostSession = ref<string>()
@@ -211,7 +228,8 @@ export function useLobby(openInvite: (link: string) => void, preserveChat?: (roo
         subscribe<LobbyEvent>('lobby-event', eventReceived),
         subscribe<VoiceStatus>('voice-status', status => {
           localVoice.value = status
-          if (['device-error', 'error', 'failed', 'disconnected', 'idle'].includes(status.state)) {
+          if ((status.state === 'device-error' && !status.inputActive) ||
+              ['error', 'failed', 'disconnected', 'idle'].includes(status.state)) {
             lastSpeakers.value = []
             level.value = 0
           }

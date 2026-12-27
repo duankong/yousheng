@@ -36,9 +36,11 @@ type ConnectionDetails = {
     staleLinks: number
     sampledRelayLinks: number
     slowRelayLinks: number
+    stalledLinks: number
     relayPressure: boolean
   } | null
   mediaReceiveRetrying: boolean
+  quicReceiveStalled: boolean
 }
 const byteCount = new Intl.NumberFormat('zh-CN')
 function rttLabel(ms: number | null) {
@@ -52,6 +54,9 @@ const historyDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'nume
 const panel = ref<Panel>('')
 const details = ref<ConnectionDetails>()
 const hostLinks = computed(() => details.value?.hostLinks)
+const stalledLinks = computed(() => hostLinks.value?.stalledLinks ?? Number(!!details.value?.quicReceiveStalled))
+const highRtt = computed(() => Math.max(details.value?.rttMs ?? 0,
+  hostLinks.value?.directMaxRttMs ?? 0, hostLinks.value?.relayMaxRttMs ?? 0) >= 500)
 const detailsRefresh = ref(0)
 const detailsError = ref(false)
 const invite = ref('')
@@ -74,6 +79,7 @@ let shareRequest = 0
 const { preferences, snapshot, session, ready, busy, error, offline, active, voice, level, speakers, voiceLabel, inVoice, previewError,
   connect, joinStatus, confirmHostSession, cancelJoin, leave, canRetryVoice, retryVoice, retryingVoice, history, historyLoading, historyError, refreshHistory
 } = useLobby(link => queueInvite(link), room => preserve(room))
+const callDeviceError = computed(() => voice.value.state === 'device-error' ? voice.value.message || voiceLabel.value : '')
 const installBlocked = computed(() => busy.value || active.value)
 const updater = useUpdater(preferences, ready, installBlocked, () => session.value?.id ?? null)
 const dismissedAudioError = ref('')
@@ -179,7 +185,7 @@ watch([panel, session, detailsRefresh], ([view, current], _, onCleanup) => {
       const result = await invoke<ConnectionDetails>('lobby_connection_details')
       if (cancelled) return
       details.value = result
-      if (result.hostLinks) refresh = setTimeout(readDetails, 2000)
+      refresh = setTimeout(readDetails, 2000)
     } catch {
       if (cancelled) return
       details.value = undefined
@@ -435,7 +441,8 @@ watch(offline, message => {
           </button>
         </div>
         <div v-if="active" class="voice-status">
-          <button type="button" class="connection" :class="{ online: inVoice }" title="查看房间连接详情" aria-haspopup="dialog" @click="openPanel('connection')">
+          <button type="button" class="connection" :class="{ online: inVoice }" :title="callDeviceError ? '打开声音设置' : '查看房间连接详情'"
+            aria-haspopup="dialog" @click="openPanel(callDeviceError ? 'audio' : 'connection')">
             <Signal aria-hidden="true" /><span role="status">{{ voiceLabel }}</span><ChevronRight aria-hidden="true" />
           </button>
           <button v-if="canRetryVoice" type="button" :disabled="blocked || retryingVoice" class="text-button retry-voice" @click="retryVoice">
@@ -457,7 +464,8 @@ watch(offline, message => {
     <Transition name="sheet">
       <ProfileEditor v-if="editingProfile && preferences" :preferences="preferences" :first-run="firstRun" @quit="windowAction('close')" @close="closePanel" @saved="profileSaved" />
       <SettingsDialog v-else-if="(panel === 'audio' || panel === 'updates' || panel === 'diagnostics') && preferences" ref="settings" :tab="panel" :level="level"
-        :speaking="!!snapshot && speakers.includes(snapshot.selfId)" :connected="inVoice" :preview-error="previewError"
+        :speaking="!!snapshot && speakers.includes(snapshot.selfId)" :connected="inVoice" :preview-error="previewError" :call-device-error="callDeviceError"
+        :call-input-active="voice.inputActive"
         :updater="updater" :controls="audioControls" :peer-error="peerFailure?.message" @tab="panel = $event" @close="closePanel" />
       <Dialog v-else-if="panel" :key="panel" :title="panelTitles[panel]" :dismissible="!busy || canDismissJoin" @close="closePanel">
         <div v-if="panel === 'connection'">
@@ -479,10 +487,12 @@ watch(offline, message => {
               <div v-if="lastChatReceipt"><dt>最近一条文字消息</dt>
                 <dd>{{ lastChatReceipt.elapsedMs === undefined ? '等待房主确认' : (lastChatReceipt.confirmed ? '房主已确认' : '未确认') + ' · ' + lastChatReceipt.elapsedMs + ' ms' }}</dd></div>
             </dl>
+            <p v-if="stalledLinks" class="dialog-desc relay-warning" role="status">{{ hostLinks ? stalledLinks + ' 条连接' : '与房主的连接' }}已连续至少 4 秒未收到数据，语音可能中断。</p>
+            <p v-else-if="hostLinks?.relayPressure" class="dialog-desc relay-warning" role="status">{{ hostLinks.slowRelayLinks }} 条中继连接持续变慢，共用的中继路径可能拥堵。</p>
+            <p v-else-if="hostLinks?.slowRelayLinks" class="dialog-desc">1 条中继连接持续变慢。</p>
+            <p v-else-if="highRtt" class="dialog-desc relay-warning" role="status">当前网络往返时间较长，通话可能有明显延迟。</p>
+            <p v-else-if="hostLinks?.relay && hostLinks.sampledRelayLinks < hostLinks.relay" class="dialog-desc">中继样本不足，正在收集数据。</p>
             <template v-if="hostLinks">
-              <p v-if="hostLinks.relayPressure" class="dialog-desc relay-warning" role="status">{{ hostLinks.slowRelayLinks }} 条中继连接持续变慢，共用的中继路径可能拥堵。</p>
-              <p v-else-if="hostLinks.slowRelayLinks" class="dialog-desc">1 条中继连接持续变慢。</p>
-              <p v-else-if="hostLinks.relay && hostLinks.sampledRelayLinks < hostLinks.relay" class="dialog-desc">中继样本不足，正在收集数据。</p>
               <p class="dialog-desc">每 2 秒刷新。显示最长往返时间和 QUIC 发送速率合计，新连接和刚切换路径的连接暂不计入速率。积压仅统计本机数据报队列。</p>
             </template>
             <p v-if="details?.mediaReceiveRetrying" class="dialog-desc">本机语音发送正在恢复，文字聊天可继续使用。</p>

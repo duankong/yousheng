@@ -433,7 +433,15 @@ impl AudioProbe {
     }
 
     fn marker_slot_ms(&self) -> u64 {
-        MARKER_SLOT_MS * if self.long_run { 4 } else { 1 }
+        // Keep the four-player rotation length in the two-player stall drill,
+        // leaving four fresh guest markers after even a 12 s interruption.
+        if self.long_run && self.players == 2 {
+            MARKER_SLOT_MS * 8
+        } else if self.long_run {
+            MARKER_SLOT_MS * 4
+        } else {
+            MARKER_SLOT_MS
+        }
     }
 
     fn marker_window_ms(&self) -> u64 {
@@ -1453,7 +1461,9 @@ async fn four_players_exchange_pcm_and_chat_through_iroh() -> Result<()> {
             run.await
         }
     };
-    if std::env::var_os("DUIPIN_TEST_TRANSPORT_DIAGNOSTICS_DIR").is_some() {
+    if std::env::var_os("DUIPIN_TEST_TRANSPORT_DIAGNOSTICS_DIR").is_some()
+        || tunnel::guest_uplink_stall_requested()
+    {
         crate::network::TEST_TRANSPORT_SAMPLE_INTERVAL
             .scope(Duration::from_millis(50), experiment)
             .await
@@ -1463,12 +1473,18 @@ async fn four_players_exchange_pcm_and_chat_through_iroh() -> Result<()> {
 }
 
 async fn multi_player_call() -> Result<()> {
-    let players = if std::env::var("DUIPIN_TEST_FIVE_PLAYERS").as_deref() == Ok("1") {
+    let guest_stall = tunnel::guest_uplink_stall_requested();
+    let players = if guest_stall {
+        2
+    } else if std::env::var("DUIPIN_TEST_FIVE_PLAYERS").as_deref() == Ok("1") {
         MAX_PLAYERS
     } else {
         DEFAULT_PLAYERS
     };
     let mixed_routes = std::env::var("DUIPIN_TEST_MIXED_RELAY").as_deref() == Ok("1");
+    if guest_stall && mixed_routes {
+        return Err("guest uplink stall requires a relayed guest".into());
+    }
     if mixed_routes && tunnel::host_relay_outgoing_bytes().is_none() {
         return Err("mixed routes require the loopback host relay observer".into());
     }
@@ -1482,6 +1498,7 @@ async fn multi_player_call() -> Result<()> {
     let host_profile = Profile::load(storage.path().join("host"))?;
     let host_identity = HostIdentity::from(&host_profile);
     let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/livekit-server.exe");
+    let diagnostics_start = Instant::now();
     let diagnostics = crate::diagnostics::Diagnostics::default();
     let start_host = crate::network::TEST_RELAY_WITH_IP.scope(
         mixed_routes,
@@ -1524,7 +1541,7 @@ async fn multi_player_call() -> Result<()> {
             }
         }
         for index in 0..players - 1 {
-            let diagnostics = if export_diagnostics.is_some() {
+            let diagnostics = if export_diagnostics.is_some() || guest_stall {
                 diagnostics.clone()
             } else {
                 crate::diagnostics::Diagnostics::default()
@@ -1551,14 +1568,23 @@ async fn multi_player_call() -> Result<()> {
     let result = timeout(Duration::from_secs(100), scenario)
         .await
         .map_err(|_| format!("{players}-player iroh scenario timed out"));
+    tunnel::begin_teardown();
     join_all(guests.into_iter().map(GuestEndpoint::close)).await;
     host.close().await;
-    if export_diagnostics.is_some() || inject_host_receive {
+    trace.write()?;
+    if export_diagnostics.is_some() || inject_host_receive || guest_stall {
         let directory = export_diagnostics
             .as_deref()
             .map_or(storage.path(), Path::new);
         std::fs::create_dir_all(directory).map_err(err)?;
         let report = diagnostics.export(directory).map_err(err)?;
+        if guest_stall {
+            if let Some(window) = tunnel::stall_window() {
+                let data =
+                    serde_json::from_slice(&std::fs::read(&report).map_err(err)?).map_err(err)?;
+                verify_stall_diagnostics(&data, diagnostics_start, window)?;
+            }
+        }
         if inject_host_receive && matches!(&result, Ok(Ok(()))) {
             let report: Value =
                 serde_json::from_slice(&std::fs::read(report).map_err(err)?).map_err(err)?;
@@ -1581,8 +1607,63 @@ async fn multi_player_call() -> Result<()> {
             );
         }
     }
-    trace.write()?;
     result?
+}
+
+fn verify_stall_diagnostics(
+    report: &Value,
+    origin: Instant,
+    (start, resume): FaultWindow,
+) -> Result<()> {
+    let events = report["events"]
+        .as_array()
+        .ok_or("missing diagnostics events")?;
+    let queued = events
+        .iter()
+        .map(|event| &event["data"])
+        .filter(|data| data["role"] == "guest")
+        .filter_map(|data| data["quic_datagram_send_buffer_queued_payload_bytes"].as_u64())
+        .max()
+        .ok_or("missing guest QUIC queue samples")?;
+    println!("guest peak queued DATAGRAM payload: {queued} bytes");
+    if resume - start <= Duration::from_secs(5) {
+        return Ok(());
+    }
+    let start_ms = (start - origin).as_millis() as u64;
+    let resume_ms = (resume - origin).as_millis() as u64;
+    let mut host = events.iter().filter_map(|event| {
+        let data = &event["data"];
+        (data["role"] == "host" && data["phase"] == "periodic")
+            .then_some((event["elapsed_ms"].as_u64()?, data))
+    });
+    let (detected, stalled) = host
+        .find(|(at, sample)| {
+            (start_ms..resume_ms).contains(at) && sample["quic_receive_stalled"] == true
+        })
+        .ok_or("host did not flag the guest uplink stall")?;
+    let idle = stalled["quic_receive_idle_ms"]
+        .as_u64()
+        .ok_or("missing QUIC receive idle time")?;
+    let bytes = stalled["quic_udp_payload_bytes_received"]
+        .as_u64()
+        .ok_or("missing QUIC received bytes")?;
+    let (cleared, _) = host
+        .find(|(at, sample)| {
+            *at >= resume_ms
+                && sample["link_id"] == stalled["link_id"]
+                && sample["quic_udp_payload_bytes_received"]
+                    .as_u64()
+                    .is_some_and(|total| total > bytes)
+                && sample["quic_receive_stalled"] == false
+                && sample["quic_receive_idle_ms"] == 0
+        })
+        .ok_or("host did not clear the QUIC stall after traffic resumed")?;
+    println!(
+        "host QUIC stall detected after {} ms (idle {idle} ms), cleared {} ms after resume",
+        detected - start_ms,
+        cleared - resume_ms
+    );
+    Ok(())
 }
 
 async fn exercise_players(
@@ -1769,7 +1850,14 @@ async fn exercise_players(
                 None
             };
             let relay_window = if relay_stall {
-                tokio::time::sleep_until(probe.schedule() + Duration::from_millis(2_880)).await;
+                // In the two-player drill the next reverse marker starts 360 ms
+                // into the hold, before withheld ACKs can exhaust the send window.
+                let offset_ms = if tunnel::guest_uplink_stall_requested() {
+                    2_200
+                } else {
+                    2_880
+                };
+                tokio::time::sleep_until(probe.schedule() + Duration::from_millis(offset_ms)).await;
                 let report = tunnel::stall_host_relay()
                     .await?
                     .ok_or("host relay stall fixture was not started")?;
@@ -1902,9 +1990,17 @@ async fn exercise_players(
                 );
             }
             let timing = probe.check_timing();
-            let decoded = report_probe("decoded", &decoded, probe);
-            println!("mixed callback low-level runs describe the entire receiver mix");
-            let rendered = report_probe("mixed callback", &rendered, probe);
+            let quality = if tunnel::guest_uplink_stall_requested() {
+                let window = relay_window.ok_or("missing guest uplink stall")?;
+                let rtc = rtp_trace::report_guest_stall(window, probe.deadline());
+                let decoded = report_guest_stall("decoded", &decoded, probe, window);
+                let rendered = report_guest_stall("mixed callback", &rendered, probe, window);
+                rtc.and(decoded).and(rendered)
+            } else {
+                let decoded = report_probe("decoded", &decoded, probe);
+                println!("mixed callback low-level runs describe the entire receiver mix");
+                decoded.and(report_probe("mixed callback", &rendered, probe))
+            };
             if sfu_audio_loss {
                 let loss = SFU_AUDIO_LOSS.get().unwrap().lock().unwrap();
                 let tracks = loss.dropped.len();
@@ -1934,7 +2030,7 @@ async fn exercise_players(
             } else {
                 Ok(())
             };
-            timing.and(recovery).and(uplink).and(decoded).and(rendered)
+            timing.and(recovery).and(uplink).and(quality)
         };
         tokio::select! {
             result = feeds.join_next() => {
@@ -2046,6 +2142,73 @@ async fn observe_relay_uplink(probe: &AudioProbe) -> Result<()> {
     Ok(())
 }
 
+fn report_guest_stall(
+    endpoint: &str,
+    paths: &[MeasuredPath],
+    probe: &AudioProbe,
+    (started, resumed): FaultWindow,
+) -> Result<()> {
+    // Whole-call delivery percentages would charge the intentional outage as
+    // loss. Count every post-resume input, including markers missing at EOF.
+    let budget = Duration::from_millis(MARKER_BUDGET_MS);
+    let mut failures = Vec::new();
+    for sender in 0..=1 {
+        let label = if sender == 0 {
+            "host -> guest"
+        } else {
+            "guest -> host"
+        };
+        let path = paths
+            .iter()
+            .find(|p| p.sender == sender && p.receiver == 1 - sender)
+            .ok_or_else(|| format!("missing {endpoint} {label}"))?;
+        let mut reverse_live = false;
+        let mut replayed = 0;
+        let mut fresh = 0;
+        let mut timely = 0;
+        for (sent, delay) in probe.sent[sender].iter().zip(path.marks) {
+            let sent = *sent
+                .get()
+                .ok_or("missing input marker during guest stall drill")?;
+            if sent < started {
+                if delay.is_none_or(|delay| sent + delay >= started) {
+                    return Err(format!("{endpoint} {label} missing pre-stall marker"));
+                }
+            } else if sent < resumed {
+                if let Some(delay) = delay {
+                    if sent + delay < resumed {
+                        if sender == 1 {
+                            return Err(format!("{endpoint} guest marker crossed stalled uplink"));
+                        }
+                        reverse_live = true;
+                    } else {
+                        replayed += 1;
+                    }
+                }
+            } else {
+                fresh += 1;
+                timely += usize::from(delay.is_some_and(|delay| delay <= budget));
+            }
+        }
+        println!("{endpoint} {label}: {replayed} held markers heard after resume, {timely}/{fresh} fresh markers within {MARKER_BUDGET_MS} ms");
+        if sender == 0 && !reverse_live {
+            failures.push(format!(
+                "{endpoint} no live reverse marker during guest stall"
+            ));
+        }
+        if fresh < 2 || timely != fresh {
+            failures.push(format!(
+                "{endpoint} {label} fresh markers timely: {timely}/{fresh}"
+            ));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join(", "))
+    }
+}
+
 fn report_recovery<'a>(
     fault: &str,
     endpoint: &str,
@@ -2137,7 +2300,7 @@ async fn hear_other_players(
         .filter(|(_, (id, _))| id != listener)
         .collect();
     let mut tracks = Vec::new();
-    let timeline = rtp_trace::timeline_requested();
+    let timeline = rtp_trace::timeline_requested() || tunnel::guest_uplink_stall_requested();
     let mut samplers = JoinSet::new();
     let mut warmup = JoinSet::new();
     while !pending.is_empty() {

@@ -48,5 +48,11 @@ export interface PeerSettings { volume: number; muted: boolean }
 export interface ProfileUpdate { nickname: string; avatar: string; profileSyncError?: string }
 export interface Preferences { nickname: string; avatar?: string; audio: AudioSettings; autoUpdate: boolean; peers: Record<string, PeerSettings>; shortcutError?: string | null }
 export interface Devices { inputs: { id: string; name: string }[]; outputs: { id: string; name: string }[] }
-export interface VoiceStatus { state: string; message?: string }
+export interface VoiceStatus {
+  state: string
+  message?: string
+  direction?: 'input' | 'output' | 'both'
+  stage?: string
+  inputActive?: boolean
+}
 export const modes = { open: '持续开麦', activation: '语音激活', ptt: '按键说话' } as const

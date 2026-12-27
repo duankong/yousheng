@@ -1,4 +1,7 @@
-use super::Mixer;
+use super::{
+    devices::{DeviceDirection, DeviceStage},
+    Mixer,
+};
 use crate::diagnostics::{Diagnostics, Event};
 use futures_util::{Stream, StreamExt};
 use livekit::{
@@ -26,6 +29,7 @@ pub(crate) enum VoiceEvent {
     Status {
         call_id: u64,
         elapsed_ms: u64,
+        #[serde(flatten)]
         state: VoiceState,
     },
     Sample {
@@ -42,7 +46,7 @@ pub(crate) enum VoiceEvent {
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum VoiceState {
     Connecting,
     Connected,
@@ -51,7 +55,14 @@ pub(crate) enum VoiceState {
     Reconnecting,
     Reconnected,
     Disconnected,
-    DeviceError,
+    DeviceError {
+        direction: DeviceDirection,
+        stage: DeviceStage,
+    },
+    DeviceConfigurationFailed {
+        direction: DeviceDirection,
+        stage: DeviceStage,
+    },
     DeviceRecovered,
     DeviceConfigured,
 }
@@ -688,6 +699,30 @@ fn seconds_to_ms(seconds: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_error_export_preserves_status_and_omits_private_details() {
+        let diagnostics = Diagnostics::default();
+        let call = ConnectingCall::begin(&diagnostics).finish();
+        let error = super::super::devices::select("1:private-device", true).unwrap_err();
+        call.status(VoiceState::DeviceError {
+            direction: error.direction,
+            stage: error.stage,
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let path = diagnostics.export(directory.path()).unwrap();
+        let document: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        let events = &document["events"];
+        assert_eq!(events[0]["data"]["state"], "connecting");
+        let data = &events[1]["data"];
+        assert_eq!(data["kind"], "status");
+        assert_eq!(data["state"], "device_error");
+        assert_eq!(data["direction"], "input");
+        assert_eq!(data["stage"], "legacy_selection");
+        assert!(!document.to_string().contains("private-device"));
+        assert!(!document.to_string().contains(&error.message));
+    }
 
     fn samples(diagnostics: &Diagnostics) -> Vec<serde_json::Value> {
         let directory = tempfile::tempdir().unwrap();

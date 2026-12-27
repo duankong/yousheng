@@ -104,6 +104,7 @@ struct ConnectionDetails {
     transport: &'static str,
     rtt_ms: Option<f64>,
     host_links: Option<HostLinkSummary>,
+    quic_receive_stalled: bool,
     media_receive_retrying: bool,
 }
 
@@ -111,11 +112,11 @@ struct ConnectionDetails {
 async fn lobby_connection_details(state: State<'_, Desktop>) -> Result<ConnectionDetails, String> {
     let slot = state.rooms.current.read().await;
     let session = slot.as_ref().ok_or("房间已断开")?;
-    let (transport, rtt_ms) = match &session.guest {
-        None => ("local", None),
+    let (transport, rtt_ms, quic_receive_stalled) = match &session.guest {
+        None => ("local", None, false),
         Some(guest) => match guest.selected_path() {
-            Some((route, rtt)) => (route, Some(rtt.as_secs_f64() * 1000.0)),
-            None => ("unknown", None),
+            Some((route, rtt, stalled)) => (route, Some(rtt.as_secs_f64() * 1000.0), stalled),
+            None => ("unknown", None, false),
         },
     };
     Ok(ConnectionDetails {
@@ -125,6 +126,7 @@ async fn lobby_connection_details(state: State<'_, Desktop>) -> Result<Connectio
             .host
             .as_ref()
             .map(|host| host.overlay.connection_summary()),
+        quic_receive_stalled,
         media_receive_retrying: session
             .guest
             .as_ref()
