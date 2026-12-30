@@ -1,5 +1,5 @@
 use super::*;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio_tungstenite::{connect_async, tungstenite::Message as Frame};
 
 const INVITE: &str = "this-test-invite-is-public";
@@ -77,7 +77,7 @@ impl TestRoom {
 
 #[tokio::test]
 async fn eviction_refreshes_previous_cards_then_resumes_chat_deltas() {
-    use crate::chat::MAX_FILE;
+    use crate::chat::{HISTORY_LIMIT, MAX_FILE};
     let room = TestRoom::start(config()).await;
     let (_host, host) = room.login('a', "Host").await;
     let id = host["selfId"].as_str().unwrap();
@@ -97,10 +97,18 @@ async fn eviction_refreshes_previous_cards_then_resumes_chat_deltas() {
     assert!(full.get("messagesAfter").is_none());
     assert_eq!(full["messages"][0]["id"], first["messages"][0]["id"]);
     assert_eq!(full["messages"][0]["attachment"]["expired"], true);
-    core.chat.send(id, "Host", "after").unwrap();
+    // Fill the window so the next upload evicts the oldest live file by count.
+    for _ in 4..HISTORY_LIMIT {
+        core.chat.send(id, "Host", "after").unwrap();
+    }
     let delta = core.snapshot(id, &mut sent);
     assert_eq!(delta["messagesAfter"], full["messages"][4]["id"]);
-    assert_eq!(delta["messages"].as_array().unwrap().len(), 1);
+    let appended = delta["messages"].as_array().unwrap();
+    assert_eq!(appended.len(), HISTORY_LIMIT - 4);
+    core.chat.attach(id, "Host", "new.bin", chunk).unwrap();
+    let upload = core.snapshot(id, &mut sent);
+    assert_eq!(upload["messagesAfter"], appended.last().unwrap()["id"]);
+    assert_eq!(upload["messages"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -134,17 +142,13 @@ async fn members_exchange_binary_files_with_session_scoped_access() {
     assert!(receiver.read(id, bytes.len() + 1, false).await.is_err());
     let stalled = downloads.try_acquire_many(2).unwrap();
     // The saved image uses the preview bytes. A fresh request for this user is busy.
-    assert_eq!(
-        receiver
-            .read(id, bytes.len(), false)
-            .await
-            .unwrap()
-            .as_ref(),
-        bytes
-    );
+    let saved = receiver.read(id, bytes.len(), false).await.unwrap();
+    assert_eq!(saved.as_ref(), bytes);
     let uncached = Transfers::new(base, peer["fileToken"].as_str().unwrap()).unwrap();
     assert!(uncached.read(id, bytes.len(), false).await.is_err());
-    assert_eq!(sender.read(id, bytes.len(), false).await.unwrap(), preview);
+    // The sender already has the original when the host acknowledges the upload.
+    let local = sender.read(id, bytes.len(), true).now_or_never();
+    assert_eq!(local, Some(Ok(preview)));
     drop(stalled);
     assert!(uncached.read(id, bytes.len(), false).await.is_ok());
     let stalled = upload.try_acquire().unwrap();

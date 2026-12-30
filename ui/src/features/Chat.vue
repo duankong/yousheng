@@ -25,18 +25,13 @@ function pick(images: boolean) {
 function selectFile(file?: File) {
   if (props.busy || uploading.value) return
   fileError.value = ''
-  if (!file) {
-    selected.value = undefined
-    focusComposer()
-    return
-  }
+  selected.value = undefined
+  if (!file) return focusComposer()
   if (!file.size || file.size > 16 * 1024 * 1024) {
-    selected.value = undefined
     fileError.value = file.size ? '单个文件最大 16 MiB' : '无法发送空文件'
     return
   }
   if (new TextEncoder().encode(file.name).length > 240) {
-    selected.value = undefined
     fileError.value = '文件名过长，请缩短后重选'
     return
   }
@@ -69,22 +64,21 @@ function refreshDay() {
 const members = computed(() => props.snapshot.members)
 const authors = computed(() => new Map(members.value.map(member => [member.id, member])))
 const roomAction = computed(() => props.host ? '关闭房间' : '退出房间')
-const messages = computed(() => {
-  let previousDay = ''
-  return history.value.map((msg, index, list) => {
-    const previous = list[index - 1]
-    const day = date.format(msg.time)
-    const clock = time.format(msg.time)
-    const startsGroup = !previous || msg.time - previous.time >= 5 * 60_000 || day !== previousDay
-    previousDay = day
-    return {
-      ...msg,
-      mine: msg.authorId === selfId.value,
-      timestamp: `${day} ${clock}`,
-      separator: startsGroup ? `${day === today.value ? '今天' : day} ${clock}` : '',
-    }
-  })
-})
+const timestamps = computed<Map<number, { day: string; clock: string }>>(previous =>
+  new Map(history.value.map(({ time: at }) => [at, previous?.get(at) ?? { day: date.format(at), clock: time.format(at) }]))
+)
+const messages = computed(() => history.value.map((msg, index, list) => {
+  const previous = list[index - 1]
+  const { day, clock } = timestamps.value.get(msg.time)!
+  const startsGroup = !previous || msg.time - previous.time >= 5 * 60_000
+    || day !== timestamps.value.get(previous.time)?.day
+  return {
+    ...msg,
+    mine: msg.authorId === selfId.value,
+    timestamp: `${day} ${clock}`,
+    separator: startsGroup ? `${day === today.value ? '今天' : day} ${clock}` : '',
+  }
+}))
 
 let reading: { message: HTMLElement; offset: number } | undefined
 function updateScroll() {
@@ -140,25 +134,21 @@ async function send() {
   if (!canSend.value) return
   const file = selected.value
   focusComposer()
-  if (file) {
-    uploading.value = true
-    fileError.value = ''
-    try {
-      const sessionId = props.sessionId
-      const bytes = new TextEncoder().encode(file.name)
-      const name = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
-      await invoke('send_attachment', await file.arrayBuffer(), {
-        headers: { 'x-session': sessionId, 'x-filename': name },
-      })
-      selected.value = undefined
-    } catch (reason) {
-      fileError.value = String(reason)
-    } finally {
-      uploading.value = false
-    }
-  } else {
-    fileError.value = ''
-    emit('send')
+  fileError.value = ''
+  if (!file) return emit('send')
+  uploading.value = true
+  try {
+    const sessionId = props.sessionId
+    const bytes = new TextEncoder().encode(file.name)
+    const name = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+    await invoke('send_attachment', await file.arrayBuffer(), {
+      headers: { 'x-session': sessionId, 'x-filename': name },
+    })
+    selected.value = undefined
+  } catch (reason) {
+    fileError.value = String(reason)
+  } finally {
+    uploading.value = false
   }
 }
 
@@ -194,7 +184,8 @@ function keydown(event: KeyboardEvent) {
           <div class="message-content" :title="msg.timestamp">
             <header v-if="!msg.mine">{{ msg.authorName }}</header>
             <p v-if="msg.attachment?.expired">{{ msg.text }} · 附件已过期</p>
-            <Attachment v-else-if="msg.attachment" :session-id="sessionId" :id="msg.id" :name="msg.text" :file="msg.attachment" @resize="restoreScroll" />
+            <Attachment v-else-if="msg.attachment" :session-id="sessionId" :id="msg.id" :name="msg.text"
+              :file="msg.attachment" :uploading="msg.mine && uploading" @resize="restoreScroll" />
             <p v-else>{{ msg.text }}</p>
           </div>
         </article>

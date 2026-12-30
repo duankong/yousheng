@@ -1,5 +1,5 @@
-use super::Shared;
-use crate::chat::{valid_filename, MAX_FILE};
+use super::{Core, Member, Shared};
+use crate::chat::{files::PREVIEW_ID, valid_filename, MAX_FILE};
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{Path, State},
@@ -18,12 +18,25 @@ fn session(headers: &HeaderMap) -> Result<Uuid, StatusCode> {
         .ok_or(StatusCode::UNAUTHORIZED)
 }
 
+fn member(core: &Core, token: Uuid) -> Result<(&String, &Member), StatusCode> {
+    core.members
+        .iter()
+        .find(|(_, m)| m.session == token)
+        .ok_or(StatusCode::FORBIDDEN)
+}
+
+fn permit(slots: Arc<Semaphore>) -> Result<OwnedSemaphorePermit, StatusCode> {
+    slots
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)
+}
+
 pub(super) async fn upload(
     State(state): State<Shared>,
     axum::Extension(slots): axum::Extension<Arc<Semaphore>>,
     headers: HeaderMap,
     body: Body,
-) -> Result<(), StatusCode> {
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
     let token = session(&headers)?;
     if let Some(length) = headers.get("content-length") {
         let size = length
@@ -35,32 +48,19 @@ pub(super) async fn upload(
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
     }
-    let raw = headers.get("x-filename").ok_or(StatusCode::BAD_REQUEST)?;
-    if raw.as_bytes().len() > 2 * crate::chat::MAX_FILENAME {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let name = String::from_utf8(hex::decode(raw.as_bytes()).map_err(|_| StatusCode::BAD_REQUEST)?)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !valid_filename(&name) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let name = headers
+        .get("x-filename")
+        .filter(|raw| raw.len() <= 2 * crate::chat::MAX_FILENAME)
+        .and_then(|raw| hex::decode(raw.as_bytes()).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|name| valid_filename(name))
+        .ok_or(StatusCode::BAD_REQUEST)?;
     let (id, _upload) = {
         let core = state.core.lock().await;
-        let (id, member) = core
-            .members
-            .iter()
-            .find(|(_, m)| m.session == token)
-            .ok_or(StatusCode::FORBIDDEN)?;
-        let permit = member
-            .upload
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-        (id.clone(), permit)
+        let (id, member) = member(&core, token)?;
+        (id.clone(), permit(member.upload.clone())?)
     };
-    let _permit = slots
-        .try_acquire()
-        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let _permit = permit(slots)?;
     let data = tokio::time::timeout(Duration::from_secs(120), to_bytes(body, MAX_FILE))
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
@@ -70,11 +70,13 @@ pub(super) async fn upload(
         return Err(StatusCode::FORBIDDEN);
     }
     let author = core.members[&id].name.clone();
-    core.chat
+    let preview_id = core
+        .chat
         .attach(&id, &author, &name, data)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     core.notify();
-    Ok(())
+    let headers = preview_id.map(|id| [(PREVIEW_ID, id.to_string())]);
+    Ok((headers, StatusCode::OK))
 }
 
 // Axum returns before the transport drains the response. Keep both permits on the
@@ -102,11 +104,7 @@ pub(super) async fn download(
     if *state.stop.borrow() {
         return Err(StatusCode::FORBIDDEN);
     }
-    let member = core
-        .members
-        .values()
-        .find(|m| m.session == token)
-        .ok_or(StatusCode::FORBIDDEN)?;
+    let (_, member) = member(&core, token)?;
     let data = core
         .chat
         .history()
@@ -118,13 +116,7 @@ pub(super) async fn download(
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(Bytes::from_owner(Download {
         data,
-        _room: slots
-            .try_acquire_owned()
-            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?,
-        _member: member
-            .downloads
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?,
+        _room: permit(slots)?,
+        _member: permit(member.downloads.clone())?,
     }))
 }

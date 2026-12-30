@@ -1,23 +1,22 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { Download, FileText, Image as Picture } from 'lucide-vue-next'
 import Dialog from './Dialog.vue'
 
-const props = defineProps<{ sessionId: string; id: string; name: string; file: { size: number; image: boolean } }>()
+const props = defineProps<{ sessionId: string; id: string; name: string; file: { size: number; image: boolean }; uploading: boolean }>()
 const emit = defineEmits<{ resize: [] }>()
 const card = ref<HTMLElement>()
 const preview = ref('')
 const expanded = ref(false)
-const loading = ref(false)
-const saving = ref(false)
+// The room can announce our new card before the upload reply primes the cache.
+const pending = ref<'save' | 'preview' | null>(props.uploading ? 'preview' : null)
+if (props.uploading) watch(() => props.uploading, () => { pending.value = null }, { once: true })
 const status = ref('')
 const size = props.file.size
 const label = size < 1024 ? size + ' B' : size < 1024 ** 2 ? Math.ceil(size / 1024) + ' KiB' : (size / 1024 ** 2).toFixed(1) + ' MiB'
 let observer: IntersectionObserver | undefined
-let previewTimer: number | undefined
-let disposed = false
-let nearby = false
+const nearby = ref(false)
 let autoPreview = props.file.image && size <= 2 * 1024 * 1024
 const height = ref(0)
 
@@ -33,26 +32,24 @@ function loaded(event: Event) {
 }
 
 async function read(save: boolean) {
-  if (disposed || loading.value || saving.value) return
-  saving.value = save
-  loading.value = !save
-  status.value = ''
+  if (!card.value || pending.value) return
+  pending.value = save ? 'save' : 'preview'
+  // An immediate save takes precedence over the deferred thumbnail download.
+  if (save && !preview.value) autoPreview = false
+  if (save || !autoPreview) status.value = ''
   try {
     const data = await invoke<ArrayBuffer>('read_attachment', {
       sessionId: props.sessionId, id: props.id, size, saveAs: save ? props.name : null,
     })
-    if (disposed) return
+    if (!card.value) return
     if (save) status.value = '已保存到下载文件夹 · ' + new TextDecoder().decode(data)
-    else if (nearby) preview.value = URL.createObjectURL(new Blob([data]))
+    else if (nearby.value) preview.value = URL.createObjectURL(new Blob([data]))
   } catch (reason) {
-    if (!save) {
-      autoPreview = false
-      height.value = 0
-    }
-    if (!disposed) status.value = String(reason)
+    if (!save) autoPreview = false
+    status.value = String(reason)
   } finally {
-    saving.value = loading.value = false
-    if (!disposed) emit('resize')
+    pending.value = null
+    if (card.value) emit('resize')
   }
 }
 
@@ -64,25 +61,22 @@ function brokenImage() {
 }
 
 // Drop decoded originals away from the viewport, retaining layout for scroll anchoring.
-watch(expanded, open => {
-  if (!open && !nearby) releasePreview()
+watchEffect(cleanup => {
+  if (!nearby.value) {
+    if (!expanded.value) releasePreview()
+  } else if (autoPreview && !preview.value && !pending.value) {
+    const timer = window.setTimeout(() => void read(false), 120)
+    cleanup(() => window.clearTimeout(timer))
+  }
 })
 onMounted(() => {
   if (!props.file.image) return
   observer = new IntersectionObserver(entries => {
-    nearby = entries[entries.length - 1].isIntersecting
-    if (!nearby && !expanded.value) releasePreview()
-    // Skip cards that just pass through the viewport during a fast scroll.
-    window.clearTimeout(previewTimer)
-    if (nearby && autoPreview && !preview.value) {
-      previewTimer = window.setTimeout(() => void read(false), 120)
-    }
+    nearby.value = entries[entries.length - 1].isIntersecting
   }, { rootMargin: '250px 0px' })
   observer.observe(card.value!)
 })
 onBeforeUnmount(() => {
-  disposed = true
-  window.clearTimeout(previewTimer)
   observer?.disconnect()
   releasePreview()
 })
@@ -90,19 +84,20 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="card" class="attachment">
-    <button v-if="preview" class="thumbnail" type="button" title="查看大图" @click="expanded = true">
-      <img :src="preview" :alt="name" @load="loaded" @error="brokenImage" />
+    <button v-if="preview || height" class="thumbnail" type="button" :style="{ height: height ? height + 'px' : undefined }"
+      :title="preview ? '查看大图' : '查看图片'" :disabled="!preview && !!pending" @click="preview ? expanded = true : read(false)">
+      <img v-if="preview" :src="preview" :alt="name" @load="loaded" @error="brokenImage" />
+      <span v-else>{{ pending === 'preview' ? '加载中…' : '查看图片' }}</span>
     </button>
-    <div v-else-if="height && autoPreview" :style="{ height: height + 'px' }" aria-hidden="true" />
     <div class="file-row">
-      <component :is="file.image ? Picture : FileText" v-if="!preview" aria-hidden="true" />
+      <component :is="file.image ? Picture : FileText" v-if="!preview && !height" aria-hidden="true" />
       <div class="file-info">
         <bdi :title="name">{{ name }}</bdi>
-        <small>{{ label }} <button v-if="file.image && !preview" class="text-button" :disabled="saving || loading" @click="read(false)">{{ loading ? '加载中…' : '查看图片' }}</button></small>
+        <small>{{ label }} <button v-if="file.image && !preview && !height" class="text-button" :disabled="!!pending" @click="read(false)">{{ pending === 'preview' ? '加载中…' : '查看图片' }}</button></small>
       </div>
-      <button class="icon-button" :disabled="saving || loading" title="保存到下载文件夹" :aria-label="'保存 ' + name" @click="read(true)"><Download /></button>
+      <button class="icon-button" :disabled="!!pending" title="保存到下载文件夹" :aria-label="'保存 ' + name" @click="read(true)"><Download /></button>
     </div>
-    <small v-if="saving || status" role="status">{{ saving ? '正在保存…' : status }}</small>
+    <small v-if="pending === 'save' || status" role="status">{{ pending === 'save' ? '正在保存…' : status }}</small>
     <Dialog v-if="expanded" :title="name" wide @close="expanded = false">
       <img class="original" :src="preview" :alt="name" />
     </Dialog>

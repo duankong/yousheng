@@ -58,7 +58,7 @@ impl Chat {
         name: &str,
         filename: &str,
         data: Bytes,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Option<Uuid>, &'static str> {
         if !valid_filename(filename) || data.is_empty() || data.len() > MAX_FILE {
             return Err("文件名或文件大小无效");
         }
@@ -68,54 +68,49 @@ impl Chat {
             || data.starts_with(b"GIF89a")
             || (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"));
 
-        let mut remaining = ROOM_BUDGET - data.len();
+        let attachment = Attachment {
+            size: data.len(),
+            image,
+            expired: false,
+            data,
+        };
+        let id = self.push(player, name, filename, Some(attachment));
+        // Only cards still in history can expire and invalidate a chat delta.
+        let mut used = 0;
         for file in self
             .messages
             .iter_mut()
             .rev()
             .filter_map(|m| m.attachment.as_mut())
+            .take_while(|file| !file.expired)
         {
-            if file.expired {
-                break;
-            }
-            if file.data.len() > remaining {
+            used += file.size;
+            if used > ROOM_BUDGET {
                 file.data = Bytes::new();
                 file.expired = true;
                 self.expiry_version += 1;
-                remaining = 0;
-            } else {
-                remaining -= file.data.len();
             }
         }
-        self.push(
-            player,
-            name,
-            filename,
-            Some(Attachment {
-                size: data.len(),
-                image,
-                expired: false,
-                data,
-            }),
-        );
-        Ok(())
+        Ok(image.then_some(id))
     }
 
-    fn push(&mut self, player: &str, name: &str, text: &str, attachment: Option<Attachment>) {
+    fn push(&mut self, player: &str, name: &str, text: &str, file: Option<Attachment>) -> Uuid {
         if self.messages.len() >= HISTORY_LIMIT {
             self.messages.pop_front();
         }
+        let id = Uuid::new_v4();
         self.messages.push_back(ChatMessage {
-            id: Uuid::new_v4().to_string(),
+            id: id.to_string(),
             author_id: player.into(),
             author_name: name.into(),
             text: text.into(),
-            attachment,
+            attachment: file,
             time: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64,
         });
+        id
     }
 
     pub fn history(&self) -> &VecDeque<ChatMessage> {
@@ -151,17 +146,10 @@ mod tests {
         expired["attachment"]["expired"] = true.into();
         assert_eq!(serde_json::to_value(&chat.history()[0]).unwrap(), expired);
         assert_eq!(chat.expiry_version, 1);
-        assert!(chat.history()[0]
-            .attachment
-            .as_ref()
-            .unwrap()
-            .data
-            .is_empty());
-        assert_eq!(chat.history()[1].text, "hello");
-        assert_eq!(
-            chat.history()[2].attachment.as_ref().unwrap().data.len(),
-            MAX_FILE
-        );
+        let history = chat.history();
+        assert!(history[0].attachment.as_ref().unwrap().data.is_empty());
+        assert_eq!(history[1].text, "hello");
+        assert_eq!(history[2].attachment.as_ref().unwrap().data.len(), MAX_FILE);
         assert!(chat
             .attach("a", "A", "too-big", Bytes::from(vec![0; MAX_FILE + 1]))
             .is_err());
